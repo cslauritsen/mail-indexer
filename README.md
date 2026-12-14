@@ -21,6 +21,8 @@ export VOYAGE_API_KEY=...
 
 mail-indexer index                      # first run embeds everything; later runs are incremental
 mail-indexer search "facture de septembre du trésorier" --from 2026-09-01 --to 2026-10-01
+mail-indexer search "facture" --folder .Church --json   # machine-readable, see below
+mail-indexer status                     # can the index be searched with these settings?
 mail-indexer show a3f9c1d2e4b5          # id prefix as printed by search
 mail-indexer reset --yes                # empty the index (needed when the embedding model changes)
 ```
@@ -36,6 +38,24 @@ mail-indexer reset --yes                # empty the index (needed when the embed
 | `EMBED_DIM` | `1024` | Vector size; must be supported by the model |
 | `EMBED_URL` | Voyage API (`http://localhost:11434/api/embed` for ollama) | Endpoint |
 | `EMBED_BATCH` | `64` | Texts per embedding request |
+
+`search` and `status` open the database read-only and never create it. Search filters:
+`--from` and `--to` (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS` in UTC, `--to` exclusive), `--sender`,
+`--folder` (as stored: `INBOX` or a Maildir++ name such as `.Church`) and `--limit`.
+
+`search --json` prints one JSON object for other programs (the Maildir MCP server uses it).
+Put `--` before untrusted search text so that it is never read as an option
+(`mail-indexer search --json --limit 5 -- "$QUERY"`):
+
+```json
+{"fingerprint": "voyage:voyage-4:1024",
+ "hits": [{"id": "a3f9…", "folder": ".Church", "maildir_name": "1797220343.M336929P1206013.localhost,S=23114,W=23470",
+           "date": "2026-09-14T10:02:03Z", "from_name": "…", "from_addr": "…", "subject": "…", "snippet": "…"}]}
+```
+
+`folder` plus `maildir_name` (the filename without its `:2,FLAGS` suffix) locate the file.
+`status --json` reports `ok`, `error`, both fingerprints, the message count and the last indexing
+time without calling the embedding API, and exits non-zero when the index cannot be searched.
 
 Vectors from different models cannot be compared. The index remembers which provider, model and
 size built it and refuses to run with other settings; run `reset --yes` and then `index` to
@@ -170,8 +190,8 @@ ingress:
 - `show` and the web viewer scan the folder to find the file; fine for a personal mailbox.
 - Attachments are not indexed; only the text and HTML bodies.
 - Sessions are not shared between processes and are lost on restart.
-- Not done yet: a `thread` view (follow In-Reply-To/References), the MCP server, and the
-  `search@` Sieve handler. They would call the same functions.
+- Not done yet: a `thread` view (follow In-Reply-To/References) and the `search@` Sieve
+  handler. The Maildir MCP server offers semantic search by running `search --json`.
 
 ## Build for Intel Ubuntu 22.04 LTS with Docker
 

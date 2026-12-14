@@ -4,6 +4,7 @@
 //! Commands:
 //!   mail-indexer index [--force]            scan the Maildir, add/move/remove messages
 //!   mail-indexer search "<text>" [filters]  hybrid (semantic + full-text) search
+//!   mail-indexer status [--json]            can the index be searched with these settings?
 //!   mail-indexer show <id-prefix>           print one message
 //!   mail-indexer serve                      web application with Google sign-in
 //!   mail-indexer reset --yes                forget everything (needed when changing embeddings)
@@ -17,7 +18,8 @@
 //!   EMBED_URL, EMBED_MODEL     defaults: Voyage API and voyage-4, or local Ollama and bge-m3
 //!   EMBED_DIM                  vector size (default 1024); must match the model
 //!   EMBED_BATCH                texts per embedding request (default 64)
-//! Search filters: --from YYYY-MM-DD  --to YYYY-MM-DD  --sender TEXT  --limit N
+//! Search filters: --from YYYY-MM-DD  --to YYYY-MM-DD  --sender TEXT  --folder .Name  --limit N
+//! (dates may also be "YYYY-MM-DD HH:MM:SS", UTC). --json prints machine-readable results.
 //! Web settings are documented in the README (BASE_URL, GOOGLE_CLIENT_ID, ...).
 
 mod auth;
@@ -30,7 +32,7 @@ mod web;
 use anyhow::{anyhow, bail, Context, Result};
 use embed::{EmbedConfig, Kind};
 use mail_parser::MessageParser;
-use rusqlite::{ffi::sqlite3_auto_extension, params, Connection, OptionalExtension};
+use rusqlite::{ffi::sqlite3_auto_extension, params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -78,17 +80,34 @@ struct Parsed {
 
 static VEC_INIT: Once = Once::new();
 
-/// Opens the database with sqlite-vec loaded. Does not touch the schema.
-fn open_conn(db: &Path) -> Result<Connection> {
-    // Register sqlite-vec for every connection opened after this point.
+/// Registers sqlite-vec for every connection opened after this point.
+fn register_vec() {
     VEC_INIT.call_once(|| unsafe {
         sqlite3_auto_extension(Some(std::mem::transmute(
             sqlite_vec::sqlite3_vec_init as *const (),
         )));
     });
+}
+
+/// Opens the database with sqlite-vec loaded. Does not touch the schema.
+fn open_conn(db: &Path) -> Result<Connection> {
+    register_vec();
     let conn = Connection::open(db).context("cannot open database")?;
     conn.busy_timeout(Duration::from_secs(10))?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(conn)
+}
+
+/// Opens an existing database read-only, for commands that only search or report.
+/// Never creates the file or the schema.
+fn open_conn_ro(db: &Path) -> Result<Connection> {
+    register_vec();
+    let conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("cannot open database {} read-only", db.display()))?;
+    conn.busy_timeout(Duration::from_secs(10))?;
     Ok(conn)
 }
 
@@ -99,38 +118,62 @@ fn open_db(cfg: &Config) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Refuses to mix vectors from different embedding models or sizes.
-fn check_fingerprint(conn: &Connection, cfg: &EmbedConfig) -> Result<()> {
-    let fp = cfg.fingerprint();
-    let stored: Option<String> = conn
+fn stored_fingerprint(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'embed_fingerprint'",
             [],
             |r| r.get(0),
         )
-        .optional()?;
+        .optional()?)
+}
+
+fn message_count(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?)
+}
+
+/// Decides, without writing anything, whether the index may be used with these settings.
+/// Returns Ok(true) when no fingerprint is stored yet and the current one should be recorded.
+fn verify_fingerprint(stored: Option<&str>, messages: i64, cfg: &EmbedConfig) -> Result<bool> {
+    let fp = cfg.fingerprint();
     match stored {
-        Some(s) if s == fp => Ok(()),
+        Some(s) if s == fp => Ok(false),
         Some(s) => bail!(
             "the index was built with embeddings '{s}' but the current settings are '{fp}'; \
              run 'mail-indexer reset --yes' and then 'index' to rebuild it"
         ),
         None => {
-            let n: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
             // Indexes created before this check always used the local bge-m3 model.
-            if n > 0 && !(cfg.provider == "ollama" && cfg.model == "bge-m3") {
+            if messages > 0 && !(cfg.provider == "ollama" && cfg.model == "bge-m3") {
                 bail!(
                     "the existing index predates the embedding check and was built with ollama/bge-m3; \
                      run 'mail-indexer reset --yes' and then 'index' to rebuild it with '{fp}'"
                 );
             }
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('embed_fingerprint', ?1)",
-                params![fp],
-            )?;
-            Ok(())
+            Ok(true)
         }
     }
+}
+
+/// Refuses to mix vectors from different embedding models or sizes, and records the
+/// fingerprint the first time.
+fn check_fingerprint(conn: &Connection, cfg: &EmbedConfig) -> Result<()> {
+    let stored = stored_fingerprint(conn)?;
+    let n = message_count(conn)?;
+    if verify_fingerprint(stored.as_deref(), n, cfg)? {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('embed_fingerprint', ?1)",
+            params![cfg.fingerprint()],
+        )?;
+    }
+    Ok(())
+}
+
+/// Read-only variant of `check_fingerprint`, for search and status.
+fn check_fingerprint_ro(conn: &Connection, cfg: &EmbedConfig) -> Result<()> {
+    let stored = stored_fingerprint(conn)?;
+    verify_fingerprint(stored.as_deref(), message_count(conn)?, cfg)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Maildir scan
@@ -624,10 +667,21 @@ fn cmd_reset(cfg: &Config) -> Result<()> {
 // ---------------------------------------------------------------- search and show
 
 #[tracing::instrument(skip_all)]
-fn cmd_search(cfg: &Config, query: &str, filters: &search::Filters, limit: usize) -> Result<()> {
-    let conn = open_db(cfg)?;
-    check_fingerprint(&conn, &cfg.embed)?;
+fn cmd_search(
+    cfg: &Config,
+    query: &str,
+    filters: &search::Filters,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
+    // Searching never writes, so it also works where the database is read-only.
+    let conn = open_conn_ro(&cfg.db)?;
+    check_fingerprint_ro(&conn, &cfg.embed)?;
     let hits = search::search(&conn, &cfg.embed, query, filters, limit)?;
+    if json {
+        println!("{}", hits_json(&cfg.embed, &hits));
+        return Ok(());
+    }
     if hits.is_empty() {
         println!("no results");
     }
@@ -645,6 +699,60 @@ fn cmd_search(cfg: &Config, query: &str, filters: &search::Filters, limit: usize
         println!("   {}", h.snippet);
     }
     Ok(())
+}
+
+/// Machine-readable search results, for other programs such as the Maildir MCP server.
+/// Dates are RFC 3339 in UTC. `folder` and `maildir_name` locate the file in the Maildir.
+fn hits_json(cfg: &EmbedConfig, hits: &[search::Hit]) -> serde_json::Value {
+    let hits: Vec<serde_json::Value> = hits
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "id": h.id,
+                "folder": h.folder,
+                "maildir_name": h.maildir_name,
+                "date": format!("{}Z", h.date.replacen(' ', "T", 1)),
+                "from_name": h.from_name,
+                "from_addr": h.from_addr,
+                "subject": h.subject,
+                "snippet": h.snippet,
+            })
+        })
+        .collect();
+    serde_json::json!({ "fingerprint": cfg.fingerprint(), "hits": hits })
+}
+
+/// Reports whether the index can be searched with the current settings, without calling
+/// the embedding API. Fails (non-zero exit) when it cannot.
+fn cmd_status(cfg: &Config, json: bool) -> Result<()> {
+    let conn = open_conn_ro(&cfg.db)?;
+    let stored = stored_fingerprint(&conn)?;
+    let messages = message_count(&conn)?;
+    let last_indexed: Option<String> = conn.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', MAX(indexed_at), 'unixepoch') FROM messages",
+        [],
+        |r| r.get(0),
+    )?;
+    let check = verify_fingerprint(stored.as_deref(), messages, &cfg.embed);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": check.is_ok(),
+                "error": check.as_ref().err().map(|e| e.to_string()),
+                "fingerprint": cfg.embed.fingerprint(),
+                "stored_fingerprint": stored,
+                "messages": messages,
+                "last_indexed": last_indexed,
+            })
+        );
+    } else {
+        println!("Database:     {}", cfg.db.display());
+        println!("Messages:     {messages}");
+        println!("Last indexed: {}", last_indexed.as_deref().unwrap_or("never"));
+        println!("Embeddings:   {} (index: {})", cfg.embed.fingerprint(), stored.as_deref().unwrap_or("none"));
+    }
+    check.map(|_| ())
 }
 
 /// A message found by id, with its file parsed.
@@ -711,7 +819,8 @@ fn cmd_show(cfg: &Config, id_prefix: &str) -> Result<()> {
 fn usage() {
     eprintln!(
         "usage:\n  mail-indexer index [--force] [--maildir DIR] [--db FILE] [--skip .Junk,.Trash]\n  \
-         mail-indexer search \"text\" [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--sender TEXT] [--limit N]\n  \
+         mail-indexer search \"text\" [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--sender TEXT] [--folder .Name] [--limit N] [--json]\n  \
+         mail-indexer status [--json]\n  \
          mail-indexer show <id-prefix> [--maildir DIR]\n  \
          mail-indexer serve [--maildir DIR] [--db FILE]\n  \
          mail-indexer reset --yes [--db FILE]"
@@ -732,8 +841,14 @@ fn main() -> Result<()> {
     let mut pos: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
+        // "--" ends the options: everything after it is text, even if it starts with "--".
+        // Programs that pass untrusted search text (such as the MCP server) rely on this.
+        if args[i] == "--" {
+            pos.extend(args[i + 1..].iter().cloned());
+            break;
+        }
         if let Some(k) = args[i].strip_prefix("--") {
-            if k == "yes" || k == "force" {
+            if k == "yes" || k == "force" || k == "json" {
                 opts.insert(k.to_string(), "1".to_string());
                 i += 1;
                 continue;
@@ -818,9 +933,11 @@ fn main() -> Result<()> {
                 from: opts.get("from").cloned(),
                 to: opts.get("to").cloned(),
                 sender: opts.get("sender").cloned(),
+                folder: opts.get("folder").cloned(),
             };
-            cmd_search(&cfg, &pos.join(" "), &filters, limit)
+            cmd_search(&cfg, &pos.join(" "), &filters, limit, opts.contains_key("json"))
         }
+        "status" => cmd_status(&cfg, opts.contains_key("json")),
         "show" => {
             need_maildir()?;
             let id = pos
@@ -876,5 +993,135 @@ mod tests {
     #[test]
     fn clean_ids_strips_angle_brackets() {
         assert_eq!(clean_ids("<a@x>  <b@y>"), "a@x b@y");
+    }
+
+    fn embed_cfg(provider: &str, model: &str, dim: usize, url: &str) -> EmbedConfig {
+        EmbedConfig {
+            provider: provider.into(),
+            url: url.into(),
+            model: model.into(),
+            dim,
+            api_key: String::new(),
+            batch: 8,
+        }
+    }
+
+    #[test]
+    fn verify_fingerprint_accepts_only_the_same_vector_space() {
+        let cfg = embed_cfg("voyage", "voyage-4", 1024, "");
+        assert!(!verify_fingerprint(Some("voyage:voyage-4:1024"), 5, &cfg).unwrap());
+        assert!(verify_fingerprint(Some("voyage:voyage-4:512"), 5, &cfg).is_err());
+        // Nothing stored and nothing indexed: record it.
+        assert!(verify_fingerprint(None, 0, &cfg).unwrap());
+        // Nothing stored but messages present: only the legacy ollama/bge-m3 index is accepted.
+        assert!(verify_fingerprint(None, 5, &cfg).is_err());
+        let legacy = embed_cfg("ollama", "bge-m3", 1024, "");
+        assert!(verify_fingerprint(None, 5, &legacy).unwrap());
+    }
+
+    #[test]
+    fn hits_json_has_rfc3339_dates_and_maildir_location() {
+        let cfg = embed_cfg("voyage", "voyage-4", 1024, "");
+        let hit = search::Hit {
+            id: "abc".into(),
+            subject: "Invoice".into(),
+            from_name: "Jim".into(),
+            from_addr: "jim@example.com".into(),
+            date: "2026-09-14 10:02:03".into(),
+            folder: ".Church".into(),
+            maildir_name: "1797220343.M1P2.host,S=10,W=12".into(),
+            snippet: "Here is the invoice".into(),
+        };
+        let v = hits_json(&cfg, &[hit]);
+        assert_eq!(v["fingerprint"], "voyage:voyage-4:1024");
+        assert_eq!(v["hits"][0]["date"], "2026-09-14T10:02:03Z");
+        assert_eq!(v["hits"][0]["folder"], ".Church");
+        assert_eq!(v["hits"][0]["maildir_name"], "1797220343.M1P2.host,S=10,W=12");
+    }
+
+    /// Builds a tiny index, then searches it read-only through a fake Ollama server.
+    #[test]
+    fn read_only_search_filters_by_folder() {
+        const DIM: usize = 4;
+        // Fake Ollama: every query embeds to the same unit vector.
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/embed", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let body = r#"{"embeddings": [[1.0, 0.0, 0.0, 0.0]]}"#;
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+        });
+        let cfg = embed_cfg("ollama", "test-model", DIM, &url);
+
+        let dir = env::temp_dir().join(format!("mail-indexer-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("mail.db");
+        let _ = fs::remove_file(&db);
+        {
+            let conn = open_conn(&db).unwrap();
+            conn.execute_batch(&SCHEMA.replace("{DIM}", &DIM.to_string())).unwrap();
+            check_fingerprint(&conn, &cfg).unwrap();
+            for (n, (folder, name, word)) in [
+                ("INBOX", "111.M1.host", "septembre"),
+                (".Church", "222.M2.host", "septembre"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let id = format!("msg{n}");
+                conn.execute(
+                    "INSERT INTO messages (id, folder, maildir_name, date_utc, subject) \
+                     VALUES (?1, ?2, ?3, 1789000000, 'Facture')",
+                    params![id, folder, name],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO chunks (msg_id, chunk_no, text) VALUES (?1, 0, ?2)",
+                    params![id, word],
+                )
+                .unwrap();
+                let cid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO chunks_fts (rowid, text, subject, sender) VALUES (?1, ?2, 'Facture', '')",
+                    params![cid, word],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO chunk_vectors (rowid, embedding) VALUES (?1, ?2)",
+                    params![cid, embed::to_blob(&[1.0, 0.0, 0.0, 0.0])],
+                )
+                .unwrap();
+            }
+        }
+
+        let conn = open_conn_ro(&db).unwrap();
+        check_fingerprint_ro(&conn, &cfg).unwrap();
+        assert!(conn.execute("DELETE FROM messages", []).is_err(), "connection must be read-only");
+
+        let all = search::search(&conn, &cfg, "facture septembre", &Default::default(), 10).unwrap();
+        assert_eq!(all.len(), 2);
+
+        let filters = search::Filters {
+            folder: Some(".Church".into()),
+            ..Default::default()
+        };
+        let church = search::search(&conn, &cfg, "facture septembre", &filters, 10).unwrap();
+        assert_eq!(church.len(), 1);
+        assert_eq!(church[0].folder, ".Church");
+        assert_eq!(church[0].maildir_name, "222.M2.host");
+
+        let other = embed_cfg("ollama", "other-model", DIM, &url);
+        assert!(check_fingerprint_ro(&conn, &other).is_err());
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_open_does_not_create_a_database() {
+        let missing = env::temp_dir().join(format!("mail-indexer-missing-{}.db", std::process::id()));
+        assert!(open_conn_ro(&missing).is_err());
+        assert!(!missing.exists());
     }
 }
