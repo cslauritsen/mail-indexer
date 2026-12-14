@@ -10,12 +10,14 @@ const RRF_K: f64 = 60.0;
 /// Vector hits farther than this are dropped (override with MAX_DIST).
 const MAX_VEC_DIST: f64 = f64::INFINITY;
 
-/// Optional filters. Dates are YYYY-MM-DD; `to` is exclusive.
+/// Optional filters. Dates are YYYY-MM-DD (or YYYY-MM-DD HH:MM:SS, UTC); `to` is exclusive.
 #[derive(Default, Clone)]
 pub struct Filters {
     pub from: Option<String>,
     pub to: Option<String>,
     pub sender: Option<String>,
+    /// Exact folder as stored: 'INBOX' or a Maildir++ name such as '.Church'.
+    pub folder: Option<String>,
 }
 
 pub struct Hit {
@@ -26,6 +28,8 @@ pub struct Hit {
     /// "YYYY-MM-DD HH:MM:SS" in UTC
     pub date: String,
     pub folder: String,
+    /// Maildir filename without the ':2,FLAGS' suffix.
+    pub maildir_name: String,
     pub snippet: String,
 }
 
@@ -170,18 +174,19 @@ pub fn search(
     // 4. Apply filters, keep the best chunk per message.
     let mut st = conn.prepare(
         "SELECT m.id, m.subject, m.from_name, m.from_addr, datetime(m.date_utc, 'unixepoch'), \
-                m.folder, m.snippet \
+                m.folder, m.snippet, m.maildir_name \
          FROM chunks c JOIN messages m ON m.id = c.msg_id \
          WHERE c.id = ?1 \
            AND (?2 IS NULL OR m.date_utc >= ?2) \
            AND (?3 IS NULL OR m.date_utc <  ?3) \
-           AND (?4 IS NULL OR m.from_addr LIKE ?4 ESCAPE '\\' OR m.from_name LIKE ?4 ESCAPE '\\')",
+           AND (?4 IS NULL OR m.from_addr LIKE ?4 ESCAPE '\\' OR m.from_name LIKE ?4 ESCAPE '\\') \
+           AND (?5 IS NULL OR m.folder = ?5)",
     )?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut hits: Vec<Hit> = Vec::new();
     for (chunk_id, _) in ranked {
         let row = st
-            .query_row(params![chunk_id, date_from, date_to, sender_pat], |r| {
+            .query_row(params![chunk_id, date_from, date_to, sender_pat, filters.folder], |r| {
                 Ok(Hit {
                     id: r.get::<_, String>(0)?,
                     subject: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -190,6 +195,7 @@ pub fn search(
                     date: r.get::<_, String>(4)?,
                     folder: r.get::<_, String>(5)?,
                     snippet: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    maildir_name: r.get::<_, String>(7)?,
                 })
             })
             .optional()?;

@@ -525,6 +525,7 @@ fn run_search(
         from: nonempty(param(params, "from")),
         to: nonempty(param(params, "to")),
         sender: nonempty(param(params, "sender")),
+        folder: None,
     };
     let mut text = q.to_string();
     let mut note = None;
@@ -655,6 +656,7 @@ mod tests {
             from: Some("2026-09-01".into()),
             to: Some("2026-10-01".into()),
             sender: Some("trésorier".into()),
+            folder: None,
         };
         let d = describe("facture", &f);
         assert!(d.contains("facture") && d.contains("2026-09-01") && d.contains("trésorier"));
