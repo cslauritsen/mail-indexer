@@ -173,13 +173,20 @@ ingress:
 - Not done yet: a `thread` view (follow In-Reply-To/References), the MCP server, and the
   `search@` Sieve handler. They would call the same functions.
 
-## Build for Intel Ubuntu 22.04 LTS with Docker
+## Build for Intel Ubuntu 22.04 LTS
 
-Build an Intel/AMD64 Ubuntu 22.04-compatible Linux binary and export it to `dist/`:
+Cross-compile on the Mac, without Docker or emulation, into `dist/mail-indexer`:
+
+```sh
+brew install zig && cargo install cargo-zigbuild --locked   # once
+make linux
+```
+
+zig acts as the C cross-compiler for SQLite, sqlite-vec and ring, and links against
+glibc 2.35, so the binary runs on Ubuntu 22.04 and later.
+
+The `Dockerfile` remains as an alternative:
 
 ```sh
 docker buildx build --platform linux/amd64 --output type=local,dest=./dist .
 ```
-
-The executable will be `dist/filter-handler`. The host that runs it must provide the configured
-`sievec`, `sendmail`, and `git` commands.

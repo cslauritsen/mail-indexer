@@ -2,7 +2,7 @@
 # Deploys mail-indexer to a Linux server: binary, directories, systemd units.
 #
 #   cp deploy/ansible/inventory.example.ini deploy/ansible/inventory.ini   # then edit the host
-#   docker build --target artifact --output type=local,dest=./dist .
+#   make linux        # cross-compiles to ./dist (needs zig + cargo-zigbuild)
 #   ansible-playbook -i deploy/ansible/inventory.ini deploy/ansible/playbook.yml
 #
 # The first run installs a template /etc/mail-indexer.env and stops there. Fill in the
@@ -37,7 +37,7 @@
         that: local_bin.stat.exists
         fail_msg: >-
           {{ local_binary }} not found. Build it first:
-          docker build --target artifact --output type=local,dest=./dist .
+          make linux
 
     - name: Check that the Maildir exists
       ansible.builtin.stat:
