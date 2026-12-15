@@ -1,6 +1,7 @@
 //! Hybrid search: semantic (sqlite-vec) + full text (FTS5), merged with Reciprocal Rank Fusion.
 
-use crate::embed::{self, EmbedConfig, Kind};
+use crate::embed::{self, EmbedConfig, HttpStatus, Kind};
+use crate::rerank::{self, RerankConfig};
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use std::collections::{HashMap, HashSet};
@@ -54,7 +55,6 @@ pub struct Hit {
     pub distance: Option<f64>,
     /// The message's best chunk (`chunks.id`): the meaning list's when the message was in
     /// both lists. Not part of the JSON.
-    #[allow(dead_code)] // read by tests until the reranker and snippets use it
     pub chunk_id: i64,
 }
 
@@ -64,12 +64,16 @@ pub enum Scorer {
     /// Fused rank score divided by the best possible one (top of both lists). Says how a hit
     /// compares with the other hits of the same search, not how relevant it is.
     Rrf,
+    /// The reranker's relevance score: read from the query and the text together, and
+    /// comparable from one query to the next.
+    Rerank,
 }
 
 impl Scorer {
     pub fn name(self) -> &'static str {
         match self {
             Scorer::Rrf => "rrf",
+            Scorer::Rerank => "rerank",
         }
     }
 }
@@ -86,6 +90,8 @@ pub struct Options {
     pub min_score: Option<f64>,
     /// Drop vector hits farther than this.
     pub max_dist: f64,
+    /// Reorder the best candidates with the reranker. None (the default) leaves it off.
+    pub rerank: Option<RerankConfig>,
 }
 
 impl Default for Options {
@@ -93,14 +99,18 @@ impl Default for Options {
         Options {
             min_score: None,
             max_dist: MAX_VEC_DIST,
+            rerank: None,
         }
     }
 }
 
 impl Options {
-    /// Defaults, with `MAX_DIST` from the environment when it is set.
+    /// Defaults, with `MAX_DIST` and the reranker settings from the environment.
     pub fn from_env() -> Result<Self> {
-        let mut o = Options::default();
+        let mut o = Options {
+            rerank: RerankConfig::from_env()?,
+            ..Default::default()
+        };
         if let Ok(v) = std::env::var("MAX_DIST") {
             o.max_dist = v
                 .trim()
@@ -515,9 +525,15 @@ pub fn search(
     ))?;
     let mut hits: Vec<Hit> = Vec::new();
     let best = best_possible_score();
+    // With the reranker on, it gets the best `top` candidates and --min-score applies to
+    // its score instead.
+    let wanted = match &opts.rerank {
+        Some(rc) => rc.top,
+        None => limit,
+    };
     for (msg, fused) in ranked {
         let score = (fused / best).clamp(0.0, 1.0);
-        if opts.min_score.is_some_and(|m| score < m) {
+        if opts.rerank.is_none() && opts.min_score.is_some_and(|m| score < m) {
             break; // descending order: every later hit is lower
         }
         let chunk_id = best_chunk[&msg];
@@ -540,15 +556,69 @@ pub fn search(
             .optional()?;
         let Some(hit) = row else { continue };
         hits.push(hit);
-        if hits.len() >= limit {
+        if hits.len() >= wanted {
             break;
         }
     }
+
+    // 6. Optional reranking. It fails open: any error gives the fused order.
+    let mut scorer = Scorer::Rrf;
+    if let Some(rc) = &opts.rerank {
+        match rerank_hits(conn, rc, query, hits) {
+            Ok(reranked) => {
+                hits = reranked;
+                scorer = Scorer::Rerank;
+            }
+            Err((e, fused)) => {
+                let code = e.downcast_ref::<HttpStatus>().map(|s| s.0);
+                // Status code only: the error text could echo mail content.
+                tracing::warn!(code, "reranker failed, keeping the fused order");
+                hits = fused;
+            }
+        }
+        if let Some(m) = opts.min_score {
+            hits.retain(|h| h.score >= m);
+        }
+        hits.truncate(limit);
+    }
     tracing::debug!(vector = vec_ids.len(), text = fts_ids.len(), hits = hits.len(), "search done");
-    Ok(Results {
-        hits,
-        scorer: Scorer::Rrf,
-    })
+    Ok(Results { hits, scorer })
+}
+
+/// Reorders hits by the reranker's relevance score, which becomes their score. Each hit
+/// is sent as the text that was embedded for its best chunk. On failure, returns the
+/// error with the hits unchanged.
+fn rerank_hits(
+    conn: &Connection,
+    rc: &RerankConfig,
+    query: &str,
+    hits: Vec<Hit>,
+) -> std::result::Result<Vec<Hit>, (anyhow::Error, Vec<Hit>)> {
+    if hits.is_empty() {
+        return Ok(hits);
+    }
+    let docs: Result<Vec<String>> = hits
+        .iter()
+        .map(|h| {
+            let text: String = conn.query_row("SELECT text FROM chunks WHERE id = ?1", params![h.chunk_id], |r| r.get(0))?;
+            // Same shape as the indexed text (see `prepare` in main.rs).
+            Ok(format!("Subject: {}\nFrom: {} <{}>\n\n{}", h.subject, h.from_name, h.from_addr, text))
+        })
+        .collect();
+    let order = match docs.and_then(|d| rerank::rerank(rc, query, &d)) {
+        Ok(o) => o,
+        Err(e) => return Err((e, hits)),
+    };
+    let mut slots: Vec<Option<Hit>> = hits.into_iter().map(Some).collect();
+    Ok(order
+        .into_iter()
+        .filter_map(|(i, score)| {
+            slots[i].take().map(|mut h| {
+                h.score = score.clamp(0.0, 1.0);
+                h
+            })
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -970,6 +1040,82 @@ mod tests {
         assert_eq!(d.chunk_id, near_chunk);
         assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
         assert!(hits.iter().all(|h| (0.0..=1.0).contains(&h.score)));
+    }
+
+    fn rerank_cfg(url: &str, top: usize) -> Options {
+        Options {
+            rerank: RerankConfig::new("rerank-test", url, top, "test-key"),
+            ..Default::default()
+        }
+    }
+
+    /// Four messages in meaning order m0, m1, m2, m3.
+    fn four_messages() -> TestIndex {
+        let ix = TestIndex::new(at_angle(0.0));
+        for i in 0..4 {
+            let id = format!("m{i}");
+            let m = Msg {
+                subject: "Sujet",
+                ..Msg::new(&id, vec![(format!("texte {i}"), at_angle(0.1 * (i + 1) as f32))])
+            };
+            ix.add(&m);
+        }
+        ix
+    }
+
+    #[test]
+    fn reranker_order_and_scores_are_used() {
+        let ix = four_messages();
+        // Reverse the order it is given, scores 0.9, 0.8, ...
+        let (base, seen) = crate::testutil::fake_server(|body| {
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            let n = v["documents"].as_array().unwrap().len();
+            let data: Vec<_> = (0..n)
+                .map(|k| serde_json::json!({"index": n - 1 - k, "relevance_score": 0.9 - 0.1 * k as f64}))
+                .collect();
+            (200, serde_json::json!({ "data": data }).to_string())
+        });
+        let opts = rerank_cfg(&format!("{base}/v1/rerank"), 3);
+        let r = search(&ix.conn, &ix.cfg, "texte", &Filters::default(), 2, &opts).unwrap();
+        assert_eq!(r.scorer, Scorer::Rerank);
+        // m0, m1, m2 were sent; m2 comes back first.
+        assert_eq!(ids(&r.hits), vec!["m2", "m1"]);
+        assert!((r.hits[0].score - 0.9).abs() < 1e-9);
+        assert!((r.hits[1].score - 0.8).abs() < 1e-9);
+        // One request, with at most RERANK_TOP documents, in the indexed text's shape.
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        let req: serde_json::Value = serde_json::from_str(&reqs[0]).unwrap();
+        assert_eq!(req["model"], "rerank-test");
+        assert_eq!(req["query"], "texte");
+        assert_eq!(req["top_k"], 3);
+        let docs = req["documents"].as_array().unwrap();
+        assert_eq!(docs.len(), 3);
+        assert_eq!(docs[0], "Subject: Sujet\nFrom:  <someone@example.com>\n\ntexte 0");
+
+        // --min-score applies to the reranker's score.
+        let opts = Options { min_score: Some(0.85), ..opts };
+        let r = search(&ix.conn, &ix.cfg, "texte", &Filters::default(), 2, &opts).unwrap();
+        assert_eq!(ids(&r.hits), vec!["m2"]);
+    }
+
+    #[test]
+    fn reranker_failure_keeps_the_fused_order() {
+        let ix = four_messages();
+        let plain = search(&ix.conn, &ix.cfg, "texte", &Filters::default(), 3, &Options::default()).unwrap();
+        assert_eq!(plain.scorer, Scorer::Rrf);
+        let (base, seen) = crate::testutil::fake_server(|_| (500, "boom".into()));
+        let (closing, connections) = crate::testutil::closing_server();
+        for url in [format!("{base}/v1/rerank"), format!("{closing}/v1/rerank")] {
+            let r = search(&ix.conn, &ix.cfg, "texte", &Filters::default(), 3, &rerank_cfg(&url, 30)).unwrap();
+            assert_eq!(r.scorer, Scorer::Rrf);
+            assert_eq!(ids(&r.hits), ids(&plain.hits));
+            let scores = |h: &[Hit]| h.iter().map(|x| x.score).collect::<Vec<_>>();
+            assert_eq!(scores(&r.hits), scores(&plain.hits));
+        }
+        // At most one retry.
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(*connections.lock().unwrap(), 2);
     }
 
     #[test]

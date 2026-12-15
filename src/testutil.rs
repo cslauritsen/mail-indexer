@@ -9,11 +9,10 @@ use std::sync::{Arc, Mutex};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Starts a fake HTTP server on a free port. `handler` gets the request body and returns
-/// the status and body to answer with, or `None` to drop the connection without answering.
-/// Every request body is also recorded in the returned list.
+/// the status and body to answer with. Every request body is recorded in the returned list.
 pub fn fake_server<F>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
 where
-    F: Fn(&str) -> Option<(u16, String)> + Send + 'static,
+    F: Fn(&str) -> (u16, String) + Send + 'static,
 {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr().to_ip().unwrap());
@@ -24,15 +23,27 @@ where
             let mut body = String::new();
             let _ = req.as_reader().read_to_string(&mut body);
             log.lock().unwrap().push(body.clone());
-            match handler(&body) {
-                Some((code, text)) => {
-                    let _ = req.respond(tiny_http::Response::from_string(text).with_status_code(code));
-                }
-                None => drop(req),
-            }
+            let (code, text) = handler(&body);
+            let _ = req.respond(tiny_http::Response::from_string(text).with_status_code(code));
         }
     });
     (base, seen)
+}
+
+/// A server that accepts each connection and closes it without answering. Returns its
+/// base URL and the number of connections it took.
+pub fn closing_server() -> (String, Arc<Mutex<usize>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(Mutex::new(0));
+    let c = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            *c.lock().unwrap() += 1;
+            drop(stream);
+        }
+    });
+    (base, count)
 }
 
 /// Fake Ollama embedding server: every input embeds to `vector`.
@@ -43,7 +54,7 @@ pub fn fake_ollama(vector: Vec<f32>) -> String {
             .and_then(|v| v["input"].as_array().map(|a| a.len()))
             .unwrap_or(1);
         let embeddings = vec![vector.clone(); n];
-        Some((200, serde_json::json!({ "embeddings": embeddings }).to_string()))
+        (200, serde_json::json!({ "embeddings": embeddings }).to_string())
     });
     format!("{base}/api/embed")
 }

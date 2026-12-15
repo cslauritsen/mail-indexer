@@ -78,12 +78,54 @@ pub fn to_blob(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
+/// An HTTP error status from an API, kept so that callers can report the code alone.
+#[derive(Debug)]
+pub struct HttpStatus(pub u16);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP status {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// How patient a request is.
+pub struct Retry {
+    /// Per attempt.
+    pub timeout: Duration,
+    /// Attempts in all, on rate limits (429) and server errors.
+    pub status_attempts: u32,
+    /// Attempts in all, on network failures.
+    pub network_attempts: u32,
+    /// Longest wait between attempts.
+    pub max_wait: Duration,
+    /// Names the API in messages, e.g. "embedding".
+    pub label: &'static str,
+}
+
+/// For indexing: long timeouts, many retries, honours Retry-After in full.
+const EMBED_RETRY: Retry = Retry {
+    timeout: Duration::from_secs(120),
+    status_attempts: 8,
+    network_attempts: 4,
+    max_wait: Duration::MAX,
+    label: "embedding",
+};
+
 /// POSTs JSON and retries on rate limits (429), server errors and network failures.
 fn post_json(url: &str, bearer: Option<&str>, body: &Value) -> Result<Value> {
+    post_json_with(url, bearer, body, &EMBED_RETRY)
+}
+
+/// POSTs JSON with the given retry policy. A failed status is an `HttpStatus` error
+/// (with a short excerpt of the response as context).
+pub fn post_json_with(url: &str, bearer: Option<&str>, body: &Value, retry: &Retry) -> Result<Value> {
+    let label = retry.label;
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        let mut req = ureq::post(url).timeout(Duration::from_secs(120));
+        let mut req = ureq::post(url).timeout(retry.timeout);
         if let Some(key) = bearer {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
@@ -91,28 +133,32 @@ fn post_json(url: &str, bearer: Option<&str>, body: &Value) -> Result<Value> {
             Ok(resp) => {
                 return resp
                     .into_json::<Value>()
-                    .context("invalid JSON in the embedding response");
+                    .with_context(|| format!("invalid JSON in the {label} response"));
             }
             Err(ureq::Error::Status(code, resp)) => {
                 let retry_after = resp
                     .header("retry-after")
-                    .and_then(|v| v.trim().parse::<u64>().ok());
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
                 let text = resp.into_string().unwrap_or_default();
-                if (code == 429 || code >= 500) && attempt < 8 {
-                    let wait = retry_after.unwrap_or_else(|| (2u64 << attempt.min(5)).min(60));
-                    tracing::warn!(code, attempt, wait_s = wait, "embedding API error, retrying");
-                    std::thread::sleep(Duration::from_secs(wait));
+                if (code == 429 || code >= 500) && attempt < retry.status_attempts {
+                    let backoff = Duration::from_secs((2u64 << attempt.min(5)).min(60));
+                    let wait = retry_after.unwrap_or(backoff).min(retry.max_wait);
+                    tracing::warn!(code, attempt, wait_ms = wait.as_millis() as u64, "{label} API error, retrying");
+                    std::thread::sleep(wait);
                     continue;
                 }
                 let short: String = text.chars().take(300).collect();
-                bail!("embedding API error {code}: {short}");
+                return Err(anyhow::Error::new(HttpStatus(code))
+                    .context(format!("{label} API error {code}: {short}")));
             }
             Err(e) => {
-                if attempt < 4 {
-                    std::thread::sleep(Duration::from_secs(2u64 << attempt));
+                if attempt < retry.network_attempts {
+                    let wait = Duration::from_secs(2u64 << attempt).min(retry.max_wait);
+                    std::thread::sleep(wait);
                     continue;
                 }
-                return Err(anyhow::Error::new(e).context("embedding request failed"));
+                return Err(anyhow::Error::new(e).context(format!("{label} request failed")));
             }
         }
     }

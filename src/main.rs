@@ -20,12 +20,14 @@
 //!   EMBED_BATCH                texts per embedding request (default 64)
 //! Search filters: --from YYYY-MM-DD  --to YYYY-MM-DD  --sender TEXT  --folder .Name  --limit N
 //! --min-score F (0 to 1) drops weaker hits; MAX_DIST sets the vector distance cutoff.
+//! RERANK_MODEL (with VOYAGE_API_KEY) turns on the Voyage reranker; RERANK_URL, RERANK_TOP.
 //! (dates may also be "YYYY-MM-DD HH:MM:SS", UTC). --json prints machine-readable results.
 //! Web settings are documented in the README (BASE_URL, GOOGLE_CLIENT_ID, ...).
 
 mod auth;
 mod embed;
 mod nl;
+mod rerank;
 mod search;
 mod telemetry;
 #[cfg(test)]

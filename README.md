@@ -39,6 +39,9 @@ mail-indexer reset --yes                # empty the index (needed when the embed
 | `EMBED_URL` | Voyage API (`http://localhost:11434/api/embed` for ollama) | Endpoint |
 | `EMBED_BATCH` | `64` | Texts per embedding request |
 | `MAX_DIST` | `1.3` | Search: chunks farther than this from the query (L2 distance) are dropped, see below |
+| `RERANK_MODEL` | off | Voyage reranker model, e.g. `rerank-2.5`. Empty or unset: no reranking. Needs `VOYAGE_API_KEY`; read the privacy note below first |
+| `RERANK_URL` | `https://api.voyageai.com/v1/rerank` | Reranker endpoint |
+| `RERANK_TOP` | `30` | Candidates sent to the reranker per search (also the most hits a search returns with it on) |
 
 `search` and `status` open the database read-only and never create it. Search filters:
 `--from` and `--to` (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS` in UTC, `--to` exclusive), `--sender`,
@@ -62,11 +65,14 @@ Put `--` before untrusted search text so that it is never read as an option
 Hits are in descending `score` order. Fields may be added in later versions; none is renamed
 or removed.
 
-- `scorer` says what `score` means. `"rrf"`: the fused rank score divided by the best one
-  possible, so 1.0 means "first in both the meaning and the keyword list" and about 0.5
-  "first in one of them". It is derived from ranks: it says how a hit compares with the other
-  hits of the same search, not how relevant it is in absolute terms. A weak search still has
-  a top hit near 0.5.
+- `scorer` says what `score` means. `"rerank"` (reranker on, see below): the reranker's
+  relevance score for the query and the hit's text, read together. It is comparable from one
+  query to the next, so `--min-score` is most useful with the reranker on. `"rrf"`: the
+  fused rank score divided by the best one possible, so 1.0 means "first in both the meaning
+  and the keyword list" and about 0.5 "first in one of them". It is derived from ranks: it
+  says how a hit compares with the other hits of the same search, not how relevant it is in
+  absolute terms. A weak search still has a top hit near 0.5. If the reranker is on but fails or times out, the search still answers,
+  in the fused order with `"scorer": "rrf"`.
 - `distance` is the L2 distance between the query vector and the hit's best chunk (0 is
   identical; vectors are unit length, so cosine similarity = 1 − distance²/2). It is present
   only when that chunk was found by meaning, and it is the number that means the same thing
@@ -93,7 +99,16 @@ rebuild. An index created by an earlier version (ollama, `bge-m3`) is recognised
 - Requests are batched and retried on HTTP 429/5xx, honouring `Retry-After`. If a run stops, run
   `index` again: it resumes where it stopped.
 - The text of your mail is sent to Voyage while indexing. Read their terms and data-use settings
-  first. Only the search text is sent when you search.
+  first. When you search, only the search text is sent, unless the reranker is on.
+- The reranker is off unless `RERANK_MODEL` is set. With it on, every search also sends the
+  search text and the text of up to `RERANK_TOP` (30) mail chunks, with their subject and
+  sender, to Voyage. For an index built with Voyage that is text Voyage has already received.
+  For an index built with Ollama it is the first time any mail text leaves the machine.
+  It uses `VOYAGE_API_KEY` and works with either embedding provider.
+- The reranker lets the hybrid search pick its best `RERANK_TOP` candidates and puts them in
+  order by reading the query with each one (one small API call per search, 8-second timeout,
+  one retry). The request format follows Voyage's rerank API (`query`, `documents`, `model`,
+  `top_k`; answers carry `index` and `relevance_score`).
 
 ## Web application
 
@@ -158,7 +173,7 @@ Everything is set from the environment:
 
 Only OTLP over HTTP/protobuf is supported (not gRPC). Each web request is a span
 (`http.request`, with method, path and status; the query string is left out) containing the
-`search`, `embed` and `interpret` spans. Search text and mail content are never recorded,
+`search`, `embed`, `rerank` and `interpret` spans. Search text and mail content are never recorded,
 only lengths and counts. Spans are flushed when a command exits.
 
 ### Google setup
