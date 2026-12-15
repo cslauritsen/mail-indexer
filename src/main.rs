@@ -30,6 +30,7 @@ mod nl;
 mod rerank;
 mod search;
 mod telemetry;
+mod text;
 #[cfg(test)]
 mod testutil;
 mod web;
@@ -259,26 +260,6 @@ fn clean_ids(s: &str) -> String {
         .join(" ")
 }
 
-fn strip_html(h: &str) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    for c in h.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ => {
-                if !in_tag {
-                    out.push(c);
-                }
-            }
-        }
-    }
-    out
-}
-
 fn parse_file(path: &Path) -> Result<Parsed> {
     let bytes = fs::read(path)?;
     let msg = MessageParser::default()
@@ -324,8 +305,10 @@ fn parse_file(path: &Path) -> Result<Parsed> {
     let subject = msg.subject().unwrap_or("").to_string();
     let body = match msg.body_text(0) {
         Some(t) => t.to_string(),
-        None => msg.body_html(0).map(|h| strip_html(&h)).unwrap_or_default(),
+        None => msg.body_html(0).map(|h| text::strip_html(&h)).unwrap_or_default(),
     };
+    // Invisible padding (preheaders) and odd spaces go before the snippet and the chunks.
+    let body = text::clean_text(&body);
     let snippet: String = clean_body(&body)
         .split_whitespace()
         .collect::<Vec<_>>()

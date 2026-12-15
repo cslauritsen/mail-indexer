@@ -499,6 +499,8 @@ pub fn search(
     for (m, c) in fts_msgs.iter().chain(vec_msgs.iter()) {
         best_chunk.insert(m.clone(), *c);
     }
+    // The keyword list's chunk holds the search words, which makes the better snippet.
+    let kw_chunk: HashMap<String, i64> = fts_msgs.iter().cloned().collect();
     // A message found by keywords alone has no distance to vouch for it: keep it only when
     // every search word matched (such as an invoice number), not on a partial match.
     if fts_weight < KW_WEIGHT_ALL {
@@ -581,8 +583,42 @@ pub fn search(
         }
         hits.truncate(limit);
     }
+    // 7. Snippets from the matching chunk.
+    let words: Vec<String> = terms.iter().map(|t| t.trim_matches('"').to_string()).collect();
+    for h in &mut hits {
+        h.snippet = snippet_for(conn, h, kw_chunk.get(&h.id).copied(), &words)?;
+    }
     tracing::debug!(vector = vec_ids.len(), text = fts_ids.len(), hits = hits.len(), "search done");
     Ok(Results { hits, scorer })
+}
+
+/// The snippet shown for a hit: a window of its chunk around the first search word. The
+/// keyword list's chunk is used when it shows a word, else the hit's best chunk. Falls back
+/// to the stored `messages.snippet` (cleaned) when the chunk text is empty.
+fn snippet_for(conn: &Connection, h: &Hit, kw_chunk: Option<i64>, words: &[String]) -> Result<String> {
+    let chunk_text = |id: i64| -> Result<String> {
+        Ok(conn
+            .query_row("SELECT text FROM chunks WHERE id = ?1", params![id], |r| r.get::<_, String>(0))
+            .optional()?
+            .unwrap_or_default())
+    };
+    let best = chunk_text(h.chunk_id)?;
+    let mut text = best.clone();
+    if let Some(k) = kw_chunk.filter(|k| *k != h.chunk_id) {
+        let kw = chunk_text(k)?;
+        let shows = |t: &str| {
+            let f = fold(t);
+            words.iter().any(|w| f.contains(&fold(w)))
+        };
+        if shows(&kw) && !shows(&best) {
+            text = kw;
+        }
+    }
+    let snippet = crate::text::snippet_window(&text, words);
+    if snippet.is_empty() {
+        return Ok(crate::text::clean_line(&h.snippet));
+    }
+    Ok(snippet)
 }
 
 /// Reorders hits by the reranker's relevance score, which becomes their score. Each hit
@@ -1116,6 +1152,37 @@ mod tests {
         // At most one retry.
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert_eq!(*connections.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn snippet_comes_from_the_matching_chunk() {
+        let ix = TestIndex::new(at_angle(0.0));
+        let intro = "Bonjour à tous, voici les nouvelles de la paroisse. ".repeat(4);
+        let middle = "Les travaux de la salle avancent bien cette semaine. ".repeat(4);
+        let third = format!("{} Le grand événement de la chorale aura lieu samedi. {}", middle, middle);
+        // The first chunk is the closest in meaning; the word is only in the third.
+        ix.add(&Msg::new(
+            "news",
+            vec![(intro.clone(), at_angle(0.1)), (middle.clone(), at_angle(0.2)), (third, at_angle(0.3))],
+        ));
+        let hits = run(&ix, "evenement chorale", &Options::default());
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("chorale"), "{}", hits[0].snippet);
+        assert!(hits[0].snippet.contains("événement"), "{}", hits[0].snippet);
+        // Found by meaning only: the start of its best chunk.
+        let hits = run(&ix, "rien du tout", &Options::default());
+        assert!(hits[0].snippet.starts_with("Bonjour à tous"), "{}", hits[0].snippet);
+    }
+
+    #[test]
+    fn empty_chunk_falls_back_to_the_cleaned_stored_snippet() {
+        let ix = TestIndex::new(at_angle(0.0));
+        ix.add(&Msg::new("empty", vec![(String::new(), at_angle(0.1))]));
+        ix.conn
+            .execute("UPDATE messages SET snippet = 'Promo\u{200c}\u{a0}\u{34f} du jour' WHERE id = 'empty'", [])
+            .unwrap();
+        let hits = run(&ix, "promo", &Options::default());
+        assert_eq!(hits[0].snippet, "Promo du jour");
     }
 
     #[test]

@@ -73,6 +73,10 @@ or removed.
   says how a hit compares with the other hits of the same search, not how relevant it is in
   absolute terms. A weak search still has a top hit near 0.5. If the reranker is on but fails or times out, the search still answers,
   in the fused order with `"scorer": "rrf"`.
+- `snippet` is about 200 characters of plain text from the part of the mail that matched:
+  it starts a few words before the first search word (compared without case or accents),
+  or at the start of the best-matching chunk when the hit was found by meaning alone. `…`
+  marks a cut end. No markup.
 - `distance` is the L2 distance between the query vector and the hit's best chunk (0 is
   identical; vectors are unit length, so cosine similarity = 1 − distance²/2). It is present
   only when that chunk was found by meaning, and it is the number that means the same thing
@@ -216,6 +220,12 @@ ingress:
   (folder, filename without the `:2,FLAGS` suffix), so flag changes do not matter.
 - `index` adds new files, updates the folder when a message moved, and removes messages
   whose file is gone.
+- HTML-only mail is turned into text without the contents of `<style>`, `<script>`, `<head>`
+  and comments, with entities such as `&nbsp;` and `&#8204;` decoded. Invisible characters
+  (zero-width and directional marks, soft hyphens, the padding of marketing "preheaders")
+  are removed and non-breaking spaces become plain spaces, in plain-text mail too. Mail
+  indexed before this cleaning keeps its old text until the index is rebuilt
+  (`reset --yes`, then `index`); its snippets are cleaned when shown.
 - Quoted replies and signatures are dropped before chunking (about 1200 characters, at most
   8 chunks per message). Subject and sender are added to the text that gets embedded.
 - Search runs a vector query and an FTS5 query (200 chunks each), collapses each list to
