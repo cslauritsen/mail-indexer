@@ -1072,6 +1072,7 @@ mod tests {
             snippet: "Here is the invoice".into(),
             score: 0.98765,
             distance: Some(0.512345),
+            chunk_id: 1,
         };
         let results = search::Results {
             hits: vec![hit],

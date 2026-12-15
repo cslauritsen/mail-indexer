@@ -6,7 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
 
-const KNN_K: usize = 100;
+/// Chunks fetched per list. Each list is then collapsed to one entry per message, so this
+/// is larger than the number of messages it yields (a message has up to 8 chunks).
+const KNN_K: usize = 200;
 /// Reciprocal Rank Fusion constant: a list's rank r adds weight / (RRF_K + r).
 const RRF_K: f64 = 60.0;
 /// Weight of the meaning (vector) list in the fusion.
@@ -50,6 +52,10 @@ pub struct Hit {
     /// L2 distance of the hit's best chunk to the query, when that chunk was in the
     /// meaning list. Comparable from one query to the next, unlike the RRF score.
     pub distance: Option<f64>,
+    /// The message's best chunk (`chunks.id`): the meaning list's when the message was in
+    /// both lists. Not part of the JSON.
+    #[allow(dead_code)] // read by tests until the reranker and snippets use it
+    pub chunk_id: i64,
 }
 
 /// What the scores of a search mean.
@@ -265,17 +271,17 @@ pub fn best_possible_score() -> f64 {
     (VEC_WEIGHT + KW_WEIGHT_ALL) / (RRF_K + 1.0)
 }
 
-pub fn fuse(lists: &[(&[i64], f64)]) -> Vec<(i64, f64)> {
-    let mut pos: HashMap<i64, usize> = HashMap::new();
-    let mut out: Vec<(i64, f64)> = Vec::new();
+pub fn fuse<K: Clone + Eq + std::hash::Hash>(lists: &[(&[K], f64)]) -> Vec<(K, f64)> {
+    let mut pos: HashMap<K, usize> = HashMap::new();
+    let mut out: Vec<(K, f64)> = Vec::new();
     for (ids, weight) in lists {
         for (rank, id) in ids.iter().enumerate() {
             let add = weight / (RRF_K + rank as f64 + 1.0);
-            match pos.entry(*id) {
+            match pos.entry(id.clone()) {
                 Entry::Occupied(e) => out[*e.get()].1 += add,
                 Entry::Vacant(e) => {
                     e.insert(out.len());
-                    out.push((*id, add));
+                    out.push((id.clone(), add));
                 }
             }
         }
@@ -370,6 +376,29 @@ fn vector_list(conn: &Connection, qvec: &[f32], f: &BoundFilters) -> Result<Vec<
     Ok(rows)
 }
 
+/// Message id of each chunk.
+fn messages_of(conn: &Connection, chunk_ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let ids = serde_json::to_string(chunk_ids)?;
+    let mut st = conn.prepare("SELECT id, msg_id FROM chunks WHERE id IN (SELECT value FROM json_each(?1))")?;
+    let rows = st.query_map(params![ids], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Collapses a ranked chunk list to one entry per message, keeping each message's
+/// best-ranked chunk: (message id, chunk id), best first, with no gaps in the ranks.
+pub fn collapse(chunks: &[i64], msg_of: &HashMap<i64, String>) -> Vec<(String, i64)> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for c in chunks {
+        if let Some(m) = msg_of.get(c) {
+            if seen.insert(m.as_str()) {
+                out.push((m.clone(), *c));
+            }
+        }
+    }
+    out
+}
+
 /// The keyword list for one FTS5 query, best BM25 first, among chunks passing the filters.
 fn keyword_list(conn: &Connection, fts_query: &str, f: &BoundFilters) -> Result<Vec<i64>> {
     if f.is_empty() {
@@ -449,38 +478,51 @@ pub fn search(
         }
     }
 
-    // A chunk found by keywords alone has no distance to vouch for it: keep it only when
+    // 3. One entry per message: its best chunk in each list. Long mails no longer get a
+    // try per chunk, and a message liked by both lists through different chunks adds up.
+    let all_ids: Vec<i64> = vec_ids.iter().chain(fts_ids.iter()).copied().collect();
+    let msg_of = messages_of(conn, &all_ids)?;
+    let vec_msgs = collapse(&vec_ids, &msg_of);
+    let mut fts_msgs = collapse(&fts_ids, &msg_of);
+    // The message's best chunk: the meaning list's when it is in both.
+    let mut best_chunk: HashMap<String, i64> = HashMap::new();
+    for (m, c) in fts_msgs.iter().chain(vec_msgs.iter()) {
+        best_chunk.insert(m.clone(), *c);
+    }
+    // A message found by keywords alone has no distance to vouch for it: keep it only when
     // every search word matched (such as an invoice number), not on a partial match.
     if fts_weight < KW_WEIGHT_ALL {
-        fts_ids.retain(|id| dist_of.contains_key(id));
+        let in_vec: HashSet<&String> = vec_msgs.iter().map(|x| &x.0).collect();
+        fts_msgs.retain(|(m, _)| in_vec.contains(m));
     }
 
-    // 3. Weighted Reciprocal Rank Fusion.
-    let ranked = fuse(&[(&vec_ids, VEC_WEIGHT), (&fts_ids, fts_weight)]);
+    // 4. Weighted Reciprocal Rank Fusion, by message.
+    let vec_list: Vec<String> = vec_msgs.iter().map(|x| x.0.clone()).collect();
+    let fts_list: Vec<String> = fts_msgs.iter().map(|x| x.0.clone()).collect();
+    let ranked = fuse(&[(&vec_list, VEC_WEIGHT), (&fts_list, fts_weight)]);
     if debug {
-        for (n, (id, score)) in ranked.iter().take(30).enumerate() {
-            tracing::debug!(rank = n, chunk = id, score, "fused hit");
+        for (n, (m, score)) in ranked.iter().take(30).enumerate() {
+            tracing::debug!(rank = n, chunk = best_chunk[m], score, "fused hit");
         }
     }
 
-    // 4. Apply filters, keep the best chunk per message.
-    // The filter clause stays here as a safety net; both lists already respect it.
+    // 5. Look up each message. The filter clause stays as a safety net; both lists
+    // already respect it.
     let mut st = conn.prepare(&format!(
         "SELECT m.id, m.subject, m.from_name, m.from_addr, datetime(m.date_utc, 'unixepoch'), \
                 m.folder, m.snippet, m.maildir_name \
-         FROM chunks c JOIN messages m ON m.id = c.msg_id \
-         WHERE c.id = :chunk AND {FILTER_SQL}"
+         FROM messages m WHERE m.id = :msg AND {FILTER_SQL}"
     ))?;
-    let mut seen: HashSet<String> = HashSet::new();
     let mut hits: Vec<Hit> = Vec::new();
     let best = best_possible_score();
-    for (chunk_id, fused) in ranked {
+    for (msg, fused) in ranked {
         let score = (fused / best).clamp(0.0, 1.0);
         if opts.min_score.is_some_and(|m| score < m) {
             break; // descending order: every later hit is lower
         }
+        let chunk_id = best_chunk[&msg];
         let row = st
-            .query_row(bound.params(&[(":chunk", &chunk_id)]).as_slice(), |r| {
+            .query_row(bound.params(&[(":msg", &msg)]).as_slice(), |r| {
                 Ok(Hit {
                     id: r.get::<_, String>(0)?,
                     subject: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -492,13 +534,11 @@ pub fn search(
                     maildir_name: r.get::<_, String>(7)?,
                     score,
                     distance: dist_of.get(&chunk_id).copied(),
+                    chunk_id,
                 })
             })
             .optional()?;
         let Some(hit) = row else { continue };
-        if !seen.insert(hit.id.clone()) {
-            continue;
-        }
         hits.push(hit);
         if hits.len() >= limit {
             break;
@@ -715,11 +755,11 @@ mod tests {
         assert!(parse_min_score("high").is_err());
     }
 
-    /// 150 INBOX messages that match "facture" better, in meaning and in words, than one
+    /// 250 INBOX messages that match "facture" better, in meaning and in words, than one
     /// other message `odd`, built by `make_odd`.
     fn crowded_index(make_odd: impl Fn(Msg) -> Msg) -> TestIndex {
         let ix = TestIndex::new(at_angle(0.0));
-        for i in 0..150 {
+        for i in 0..250 {
             let id = format!("inbox{i}");
             ix.add(&Msg::new(&id, vec![("facture".into(), at_angle(0.001 * i as f32))]));
         }
@@ -855,7 +895,7 @@ mod tests {
         };
         let conn = &ix.conn;
         let q = &q;
-        time("no filter, KNN k=100", &|| vector_list(conn, q, &bound(None)).unwrap().len());
+        time(&format!("no filter, KNN k={KNN_K}"), &|| vector_list(conn, q, &bound(None)).unwrap().len());
         for (folder, share) in [(".Small", "1%"), (".Mid", "20%"), ("INBOX", "79%")] {
             let f = bound(Some(folder));
             time(&format!("{folder} ({share} of chunks), KNN with rowid IN"), &|| {
@@ -867,6 +907,69 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn collapse_keeps_the_best_chunk_per_message() {
+        let msg_of: HashMap<i64, String> =
+            [(1, "a"), (2, "a"), (3, "b"), (4, "a"), (5, "c")].iter().map(|(c, m)| (*c, m.to_string())).collect();
+        assert_eq!(
+            collapse(&[2, 1, 3, 4, 5], &msg_of),
+            vec![("a".to_string(), 2), ("b".to_string(), 3), ("c".to_string(), 5)]
+        );
+    }
+
+    #[test]
+    fn long_mails_get_one_entry() {
+        let ix = TestIndex::new(at_angle(0.0));
+        // A's 8 chunks all match fairly well; B and C a little less than A's best, but
+        // better than most of A's other chunks.
+        let a: Vec<(String, Vec<f32>)> =
+            (0..8).map(|i| (format!("a{i}"), at_angle(0.010 + 0.001 * i as f32))).collect();
+        ix.add(&Msg::new("A", a));
+        ix.add(&Msg::new("B", vec![("b".into(), at_angle(0.0115))]));
+        ix.add(&Msg::new("C", vec![("c".into(), at_angle(0.0135))]));
+        let hits = run(&ix, "rien", &Options::default());
+        assert_eq!(ids(&hits), vec!["A", "B", "C"]);
+        // B and C hold ranks 2 and 3 of the meaning list, not 3 and 6.
+        let best = best_possible_score();
+        assert!((hits[1].score - (1.0 / 62.0) / best).abs() < 1e-9);
+        assert!((hits[2].score - (1.0 / 63.0) / best).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lists_agree_through_different_chunks() {
+        let ix = TestIndex::new(at_angle(0.0));
+        let filler = " avec des mots en plus pour baisser le score".repeat(4);
+        ix.add(&Msg::new("X", vec![("un".into(), at_angle(0.0))]));
+        ix.add(&Msg::new("E", vec![("deux".into(), at_angle(0.1))]));
+        // D: one chunk close in meaning, another far one that holds the word.
+        ix.add(&Msg::new(
+            "D",
+            vec![("trois".into(), at_angle(0.2)), (format!("facture{filler}"), at_angle(1.5))],
+        ));
+        ix.add(&Msg::new("Y", vec![("facture".into(), at_angle(1.5))]));
+        ix.add(&Msg::new("Z", vec![("facture".into(), at_angle(1.5))]));
+        // Far chunks are out of the meaning list; the keyword list is Y, Z, D.
+        let opts = Options { max_dist: 1.0, ..Default::default() };
+        let hits = run(&ix, "facture", &opts);
+        let order = ids(&hits);
+        let pos = |id: &str| order.iter().position(|x| x == id).unwrap();
+        assert!(pos("D") < pos("E"), "{order:?}");
+        let mut unique = order.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), order.len(), "each message once");
+        // D's best chunk is the meaning list's, so it has a distance.
+        let d = &hits[pos("D")];
+        assert!(d.distance.is_some());
+        let near_chunk: i64 = ix
+            .conn
+            .query_row("SELECT id FROM chunks WHERE msg_id = 'D' AND chunk_no = 0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(d.chunk_id, near_chunk);
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+        assert!(hits.iter().all(|h| (0.0..=1.0).contains(&h.score)));
     }
 
     #[test]
