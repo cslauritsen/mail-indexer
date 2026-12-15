@@ -1101,6 +1101,11 @@ mod tests {
 
         let all = search::search(&conn, &cfg, "facture septembre", &Default::default(), 10).unwrap();
         assert_eq!(all.len(), 2);
+        // Only stop words: no keyword terms, the meaning list still answers.
+        assert!(search::fts_terms("where are the messages from").is_empty());
+        let meaning_only =
+            search::search(&conn, &cfg, "where are the messages from", &Default::default(), 10).unwrap();
+        assert_eq!(meaning_only.len(), 2);
 
         let filters = search::Filters {
             folder: Some(".Church".into()),

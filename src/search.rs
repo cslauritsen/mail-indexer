@@ -33,14 +33,107 @@ pub struct Hit {
     pub snippet: String,
 }
 
-/// Quoted search words (3+ chars, deduplicated, at most 8).
+/// Most search words sent to FTS5. With more, the longest are kept (long words are the rare ones).
+const MAX_TERMS: usize = 8;
+
+/// English function words and words people type at a search box. Lower case, diacritics
+/// removed (see `fold`), sorted: checked with a binary search.
+const STOP_EN: &[&str] = &[
+    "about", "above", "after", "again", "against", "all", "also", "although", "among", "and",
+    "another", "any", "anybody", "anyone", "anything", "are", "aren", "around", "because", "been",
+    "before", "being", "below", "between", "both", "but", "can", "cannot", "could", "couldn",
+    "did", "didn", "does", "doesn", "doing", "don", "done", "down", "during", "each", "either",
+    "else", "email", "emailed", "emails", "even", "ever", "every", "everyone", "everything",
+    "few", "find", "for", "from", "get", "give", "got", "had", "hadn", "has", "hasn", "have",
+    "haven", "having", "her", "here", "hers", "herself", "him", "himself", "his", "how",
+    "however", "into", "isn", "its", "itself", "just", "know", "let", "list", "look", "looking",
+    "mail", "mails", "may", "maybe", "message", "messages", "might", "mine", "more", "most",
+    "much", "must", "myself", "neither", "nor", "not", "nothing", "now", "off", "once", "one",
+    "ones", "only", "onto", "other", "others", "ought", "our", "ours", "ourselves", "out", "over",
+    "own", "please", "rather", "really", "same", "search", "sent", "shall", "she", "should",
+    "shouldn", "show", "since", "some", "somebody", "someone", "something", "such", "tell",
+    "than", "that", "the", "their", "theirs", "them", "themselves", "then", "there", "these",
+    "they", "this", "those", "though", "through", "thus", "till", "too", "toward", "towards",
+    "under", "until", "upon", "very", "want", "was", "wasn", "were", "weren", "what",
+    "whatever", "when", "whenever", "where", "whereas", "wherever", "whether", "which", "while",
+    "who", "whoever", "whom", "whose", "why", "will", "with", "within", "without", "won",
+    "would", "wouldn", "yet", "you", "your", "yours", "yourself", "yourselves",
+];
+
+/// French function words and words people type at a search box, in the same form as `STOP_EN`.
+const STOP_FR: &[&str] = &[
+    "afficher", "affichez", "afin", "ainsi", "alors", "apres", "assez", "aucun", "aucune",
+    "aupres", "auquel", "aura", "aurait", "aussi", "autre", "autres", "aux", "avaient", "avais",
+    "avait", "avant", "avec", "avez", "aviez", "avions", "avoir", "avons", "ayant", "car", "ceci",
+    "cela", "celle", "celles", "celui", "ces", "cet", "cette", "ceux", "chaque", "cherche",
+    "chercher", "cherchez", "chez", "combien", "comme", "comment", "contre", "courriel",
+    "courriels", "dans", "deja", "depuis", "des", "desquelles", "desquels", "doit", "donc", "dont",
+    "duquel", "elle", "elles", "encore", "entre", "envoye", "envoyee", "envoyees", "envoyes",
+    "est", "etaient", "etais", "etait", "etant", "etc", "ete", "etes", "etre", "eux", "faire",
+    "fait", "font", "ici", "ils", "jusqu", "jusque", "laquelle", "lequel", "les", "lesquelles",
+    "lesquels", "leur", "leurs", "lorsqu", "lorsque", "lui", "mail", "mails", "mais", "malgre",
+    "meme", "memes", "mes", "message", "messages", "moi", "moins", "mon", "nos", "notre", "nous",
+    "ont", "oui", "par", "parce", "parmi", "pas", "pendant", "peu", "peut", "peuvent", "plus",
+    "pour", "pourquoi", "puis", "puisque", "quand", "que", "quel", "quelle", "quelles", "quelqu",
+    "quelque", "quelques", "quels", "qui", "quoi", "rien", "sans", "sera", "serait", "seront",
+    "ses", "soit", "sommes", "son", "sont", "sous", "suis", "sur", "tandis", "tant", "tel",
+    "telle", "telles", "tels", "tes", "toi", "ton", "tous", "tout", "toute", "toutes", "tres",
+    "trouve", "trouver", "trouvez", "une", "vers", "voici", "voila", "vos", "votre", "vous",
+];
+
+/// Lower case with the common Latin diacritics removed, like FTS5's
+/// `unicode61 remove_diacritics 2` ("Été" and "ete" fold to the same word).
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' => 'e',
+            'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ō' | 'ø' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'š' | 'ś' => 's',
+            'ž' | 'ź' | 'ż' => 'z',
+            'ř' => 'r',
+            'ł' => 'l',
+            other => other,
+        })
+        .collect()
+}
+
+/// True for English and French function words (compared without case or diacritics).
+pub fn is_stop_word(word: &str) -> bool {
+    let w = fold(word);
+    STOP_EN.binary_search(&w.as_str()).is_ok() || STOP_FR.binary_search(&w.as_str()).is_ok()
+}
+
+/// Quoted search words: 3+ characters, not stop words, deduplicated. If more than
+/// `MAX_TERMS` remain, the longest are kept (ties: earlier word first), in query order.
+/// Empty when every word is a stop word; the search then uses the meaning list alone.
 pub fn fts_terms(q: &str) -> Vec<String> {
     let mut toks: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for t in q.split(|c: char| !c.is_alphanumeric()) {
         let t = t.to_lowercase();
-        if t.chars().count() >= 3 && toks.len() < 8 && !toks.contains(&t) {
+        if t.chars().count() < 3 || is_stop_word(&t) {
+            continue;
+        }
+        let f = fold(&t);
+        if !seen.contains(&f) {
+            seen.push(f);
             toks.push(t);
         }
+    }
+    if toks.len() > MAX_TERMS {
+        let mut idx: Vec<usize> = (0..toks.len()).collect();
+        // Stable sort: equal lengths keep query order.
+        idx.sort_by_key(|&i| std::cmp::Reverse(toks[i].chars().count()));
+        idx.truncate(MAX_TERMS);
+        idx.sort_unstable();
+        toks = idx.into_iter().map(|i| toks[i].clone()).collect();
     }
     toks.into_iter().map(|t| format!("\"{t}\"")).collect()
 }
@@ -228,6 +321,53 @@ mod tests {
     #[test]
     fn fts_terms_strips_operators_and_dedupes() {
         assert_eq!(fts_terms("foo\" OR bar* Foo"), vec!["\"foo\"", "\"bar\""]);
+    }
+
+    #[test]
+    fn stop_word_lists_are_sorted_and_folded() {
+        for list in [STOP_EN, STOP_FR] {
+            assert!(list.windows(2).all(|w| w[0] < w[1]), "list must be sorted and unique");
+            assert!(list.iter().all(|w| fold(w) == *w), "list must be folded");
+        }
+    }
+
+    #[test]
+    fn fts_terms_drops_english_and_french_stop_words() {
+        assert_eq!(
+            fts_terms("how are the invoices for the choir event"),
+            vec!["\"invoices\"", "\"choir\"", "\"event\""]
+        );
+        assert_eq!(
+            fts_terms("où sont les factures de la chorale"),
+            vec!["\"factures\"", "\"chorale\""]
+        );
+        // Accented and unaccented spellings are both caught.
+        assert!(is_stop_word("été") && is_stop_word("ete") && is_stop_word("DÉJÀ"));
+        assert!(is_stop_word("Comment") && is_stop_word("quand") && is_stop_word("trouve"));
+        assert!(!is_stop_word("facture") && !is_stop_word("chorale"));
+    }
+
+    #[test]
+    fn fts_terms_of_only_stop_words_is_empty() {
+        assert!(fts_terms("what are the messages from them").is_empty());
+        assert!(fts_terms("où est le courriel de la").is_empty());
+    }
+
+    #[test]
+    fn fts_terms_keeps_the_longest_eight_in_query_order() {
+        let q = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilometre";
+        // Ten content words: drop the two shortest (echo, golf), keep query order.
+        assert_eq!(
+            fts_terms(q),
+            vec![
+                "\"alpha\"", "\"bravo\"", "\"charlie\"", "\"delta\"", "\"foxtrot\"",
+                "\"hotel\"", "\"juliet\"", "\"kilometre\""
+            ]
+        );
+        // Ties keep the earlier word: nine 3-letter words, the last one goes.
+        let t = fts_terms("aaa bbb ccc ddd eee fff ggg hhh iii");
+        assert_eq!(t.len(), 8);
+        assert_eq!(t[7], "\"hhh\"");
     }
 
     #[test]

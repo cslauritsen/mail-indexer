@@ -180,7 +180,11 @@ ingress:
 - Quoted replies and signatures are dropped before chunking (about 1200 characters, at most
   8 chunks per message). Subject and sender are added to the text that gets embedded.
 - Search runs a vector query and an FTS5 query (100 candidates each), fuses the ranks,
-  then applies the date and sender filters. Filters typed in the form win over those that
+  then applies the date and sender filters. The FTS5 query leaves out English and French
+  function words ("the", "how", "les", "pour", "où", …) and words addressed to the search
+  box ("find", "email", "trouve", "courriel", …), compared without case or accents; when
+  more than 8 words remain it keeps the 8 longest. A query made only of such words is
+  searched by meaning alone. Filters typed in the form win over those that
   Claude infers from the question.
 
 ## Known limits
