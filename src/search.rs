@@ -2,7 +2,7 @@
 
 use crate::embed::{self, EmbedConfig, Kind};
 use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
 
@@ -297,6 +297,100 @@ pub fn escape_like(s: &str) -> String {
     out
 }
 
+/// The filter condition on `messages m`, shared by the keyword query, the meaning query
+/// and the final lookup so that they cannot drift apart. Every value is a bound parameter
+/// (:from, :to, :sender, :folder); a NULL parameter disables its condition.
+const FILTER_SQL: &str = "(:from IS NULL OR m.date_utc >= :from) \
+     AND (:to IS NULL OR m.date_utc < :to) \
+     AND (:sender IS NULL OR m.from_addr LIKE :sender ESCAPE '\\' OR m.from_name LIKE :sender ESCAPE '\\') \
+     AND (:folder IS NULL OR m.folder = :folder)";
+
+/// Filter values ready to bind to `FILTER_SQL`.
+struct BoundFilters {
+    /// Unix time, inclusive.
+    from: Option<i64>,
+    /// Unix time, exclusive.
+    to: Option<i64>,
+    /// LIKE pattern: case-insensitive substring of address or name, wildcards escaped.
+    sender: Option<String>,
+    /// Exact folder.
+    folder: Option<String>,
+}
+
+impl BoundFilters {
+    fn new(conn: &Connection, f: &Filters) -> Result<Self> {
+        Ok(BoundFilters {
+            from: f.from.as_deref().map(|s| date_to_ts(conn, s)).transpose()?,
+            to: f.to.as_deref().map(|s| date_to_ts(conn, s)).transpose()?,
+            sender: f.sender.as_deref().map(|s| format!("%{}%", escape_like(s))),
+            folder: f.folder.clone(),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.from.is_none() && self.to.is_none() && self.sender.is_none() && self.folder.is_none()
+    }
+
+    /// The four filter parameters followed by `extra`.
+    fn params<'a>(&'a self, extra: &[(&'a str, &'a dyn ToSql)]) -> Vec<(&'a str, &'a dyn ToSql)> {
+        let mut v: Vec<(&str, &dyn ToSql)> = vec![
+            (":from", &self.from),
+            (":to", &self.to),
+            (":sender", &self.sender),
+            (":folder", &self.folder),
+        ];
+        v.extend_from_slice(extra);
+        v
+    }
+}
+
+/// The meaning list: chunk ids nearest to `qvec`, nearest first, with their L2 distance.
+/// With filters, the chunks that pass them are handed to the vec0 query as a
+/// `rowid IN (...)` pre-filter, so the result is the nearest chunks among those (vec0
+/// compares every candidate vector; it has no approximate index that could miss one).
+fn vector_list(conn: &Connection, qvec: &[f32], f: &BoundFilters) -> Result<Vec<(i64, f64)>> {
+    let blob = embed::to_blob(qvec);
+    let rows = if f.is_empty() {
+        let mut st = conn.prepare(&format!(
+            "SELECT rowid, distance FROM chunk_vectors WHERE embedding MATCH ?1 AND k = {KNN_K} ORDER BY distance"
+        ))?;
+        let rows = st.query_map(params![blob], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else {
+        let mut st = conn.prepare(&format!(
+            "SELECT rowid, distance FROM chunk_vectors WHERE embedding MATCH :vec AND k = {KNN_K} \
+             AND rowid IN (SELECT c.id FROM chunks c JOIN messages m ON m.id = c.msg_id WHERE {FILTER_SQL}) \
+             ORDER BY distance"
+        ))?;
+        let rows = st.query_map(f.params(&[(":vec", &blob)]).as_slice(), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    Ok(rows)
+}
+
+/// The keyword list for one FTS5 query, best BM25 first, among chunks passing the filters.
+fn keyword_list(conn: &Connection, fts_query: &str, f: &BoundFilters) -> Result<Vec<i64>> {
+    if f.is_empty() {
+        let mut st = conn.prepare(&format!(
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 \
+             ORDER BY bm25(chunks_fts) LIMIT {KNN_K}"
+        ))?;
+        let rows = st.query_map(params![fts_query], |r| r.get::<_, i64>(0))?;
+        return Ok(rows.collect::<rusqlite::Result<_>>()?);
+    }
+    let mut st = conn.prepare(&format!(
+        "SELECT chunks_fts.rowid FROM chunks_fts \
+         JOIN chunks c ON c.id = chunks_fts.rowid \
+         JOIN messages m ON m.id = c.msg_id \
+         WHERE chunks_fts MATCH :q AND {FILTER_SQL} \
+         ORDER BY bm25(chunks_fts) LIMIT {KNN_K}"
+    ))?;
+    let rows = st.query_map(f.params(&[(":q", &fts_query)]).as_slice(), |r| r.get::<_, i64>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn date_to_ts(conn: &Connection, s: &str) -> Result<i64> {
     conn.query_row(
         "SELECT CAST(strftime('%s', ?1) AS INTEGER)",
@@ -315,48 +409,25 @@ pub fn search(
     limit: usize,
     opts: &Options,
 ) -> Result<Results> {
-    let date_from = filters
-        .from
-        .as_deref()
-        .map(|s| date_to_ts(conn, s))
-        .transpose()?;
-    let date_to = filters
-        .to
-        .as_deref()
-        .map(|s| date_to_ts(conn, s))
-        .transpose()?;
-    let sender_pat = filters
-        .sender
-        .as_deref()
-        .map(|s| format!("%{}%", escape_like(s)));
+    let bound = BoundFilters::new(conn, filters)?;
 
-    // 1. Semantic ranking.
+    // 1. Semantic ranking, among the chunks that pass the filters.
     let qvec = embed::embed(cfg, &[query.to_string()], Kind::Query)?.remove(0);
     let mut vec_ids: Vec<i64> = Vec::new();
     let mut dist_of: HashMap<i64, f64> = HashMap::new();
     let max_dist = opts.max_dist;
     let debug = std::env::var("SEARCH_DEBUG").is_ok();
-    {
-        let sql = format!(
-            "SELECT rowid, distance FROM chunk_vectors WHERE embedding MATCH ?1 AND k = {KNN_K} ORDER BY distance"
-        );
-        let mut st = conn.prepare(&sql)?;
-        let rows = st.query_map(params![embed::to_blob(&qvec)], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-        })?;
-        for (n, r) in rows.enumerate() {
-            let (id, dist) = r?;
-            if debug && n < 30 {
-                tracing::debug!(rank = n, chunk = id, dist, "vector hit");
-            }
-            if dist <= max_dist {
-                vec_ids.push(id);
-                dist_of.insert(id, dist);
-            }
+    for (n, (id, dist)) in vector_list(conn, &qvec, &bound)?.into_iter().enumerate() {
+        if debug && n < 30 {
+            tracing::debug!(rank = n, chunk = id, dist, "vector hit");
+        }
+        if dist <= max_dist {
+            vec_ids.push(id);
+            dist_of.insert(id, dist);
         }
     }
 
-    // 2. Full-text ranking.
+    // 2. Full-text ranking, among the chunks that pass the filters.
     let mut fts_ids: Vec<i64> = Vec::new();
     let mut fts_weight = 0.0;
     // Prefer chunks with every word; step down while "most" of the words still match
@@ -368,15 +439,7 @@ pub fn search(
         let Some(weight) = keyword_weight(k, n) else {
             break;
         };
-        let q = fts_any_k(&terms, k);
-        let mut st = conn.prepare(&format!(
-            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 \
-             ORDER BY bm25(chunks_fts) LIMIT {KNN_K}"
-        ))?;
-        let rows = st.query_map(params![q], |r| r.get::<_, i64>(0))?;
-        for r in rows {
-            fts_ids.push(r?);
-        }
+        fts_ids = keyword_list(conn, &fts_any_k(&terms, k), &bound)?;
         if !fts_ids.is_empty() {
             fts_weight = weight;
             if debug {
@@ -401,16 +464,13 @@ pub fn search(
     }
 
     // 4. Apply filters, keep the best chunk per message.
-    let mut st = conn.prepare(
+    // The filter clause stays here as a safety net; both lists already respect it.
+    let mut st = conn.prepare(&format!(
         "SELECT m.id, m.subject, m.from_name, m.from_addr, datetime(m.date_utc, 'unixepoch'), \
                 m.folder, m.snippet, m.maildir_name \
          FROM chunks c JOIN messages m ON m.id = c.msg_id \
-         WHERE c.id = ?1 \
-           AND (?2 IS NULL OR m.date_utc >= ?2) \
-           AND (?3 IS NULL OR m.date_utc <  ?3) \
-           AND (?4 IS NULL OR m.from_addr LIKE ?4 ESCAPE '\\' OR m.from_name LIKE ?4 ESCAPE '\\') \
-           AND (?5 IS NULL OR m.folder = ?5)",
-    )?;
+         WHERE c.id = :chunk AND {FILTER_SQL}"
+    ))?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut hits: Vec<Hit> = Vec::new();
     let best = best_possible_score();
@@ -420,7 +480,7 @@ pub fn search(
             break; // descending order: every later hit is lower
         }
         let row = st
-            .query_row(params![chunk_id, date_from, date_to, sender_pat, filters.folder], |r| {
+            .query_row(bound.params(&[(":chunk", &chunk_id)]).as_slice(), |r| {
                 Ok(Hit {
                     id: r.get::<_, String>(0)?,
                     subject: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -653,6 +713,160 @@ mod tests {
         assert!(parse_min_score("-0.1").is_err());
         assert!(parse_min_score("NaN").is_err());
         assert!(parse_min_score("high").is_err());
+    }
+
+    /// 150 INBOX messages that match "facture" better, in meaning and in words, than one
+    /// other message `odd`, built by `make_odd`.
+    fn crowded_index(make_odd: impl Fn(Msg) -> Msg) -> TestIndex {
+        let ix = TestIndex::new(at_angle(0.0));
+        for i in 0..150 {
+            let id = format!("inbox{i}");
+            ix.add(&Msg::new(&id, vec![("facture".into(), at_angle(0.001 * i as f32))]));
+        }
+        let filler = "facture et beaucoup d'autres mots qui diluent le score du mot recherché ".repeat(5);
+        let odd = Msg::new("odd", vec![(filler, at_angle(0.6))]);
+        ix.add(&make_odd(odd));
+        ix
+    }
+
+    fn filtered(ix: &TestIndex, f: &Filters) -> Vec<String> {
+        ids(&search(&ix.conn, &ix.cfg, "facture", f, 10, &Options::default()).unwrap().hits)
+    }
+
+    #[test]
+    fn folder_filter_applies_inside_both_lists() {
+        let ix = crowded_index(|m| Msg { folder: ".Church", ..m });
+        // Not in the global top 100 of either list.
+        assert!(!filtered(&ix, &Filters::default()).contains(&"odd".to_string()));
+        let f = Filters { folder: Some(".Church".into()), ..Default::default() };
+        assert_eq!(filtered(&ix, &f), vec!["odd"]);
+    }
+
+    #[test]
+    fn date_filter_applies_inside_both_lists() {
+        // 2020-01-15, the others are in 2026.
+        let ix = crowded_index(|m| Msg { date: 1_579_046_400, ..m });
+        let f = Filters {
+            from: Some("2020-01-01".into()),
+            to: Some("2020-02-01".into()),
+            ..Default::default()
+        };
+        assert_eq!(filtered(&ix, &f), vec!["odd"]);
+        // `to` is exclusive.
+        let f = Filters { to: Some("2020-01-15".into()), ..Default::default() };
+        assert!(filtered(&ix, &f).is_empty());
+    }
+
+    #[test]
+    fn sender_filter_applies_inside_both_lists() {
+        let ix = crowded_index(|m| Msg { from: "Treasurer_50%@church.example", ..m });
+        let f = Filters { sender: Some("TREASURER_50%".into()), ..Default::default() };
+        assert_eq!(filtered(&ix, &f), vec!["odd"]);
+        // Wildcards in the filter are literal: "_" does not match any character.
+        let f = Filters { sender: Some("treasurer_5_%".into()), ..Default::default() };
+        assert!(filtered(&ix, &f).is_empty());
+    }
+
+    /// The filtered meaning list by brute force, to check the vec0 pre-filter against.
+    fn exact_scan(conn: &Connection, q: &[f32], f: &BoundFilters) -> Vec<(i64, f64)> {
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT c.id, vec_distance_L2(v.embedding, :vec) AS d \
+                 FROM chunks c JOIN messages m ON m.id = c.msg_id \
+                 JOIN chunk_vectors v ON v.rowid = c.id \
+                 WHERE {FILTER_SQL} ORDER BY d, c.id LIMIT {KNN_K}"
+            ))
+            .unwrap();
+        let blob = embed::to_blob(q);
+        st.query_map(f.params(&[(":vec", &blob)]).as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn filtered_vector_list_is_exact() {
+        let ix = crowded_index(|m| Msg { folder: ".Church", ..m });
+        let q = at_angle(0.0);
+        for folder in [".Church", "INBOX"] {
+            let f = BoundFilters::new(&ix.conn, &Filters { folder: Some(folder.into()), ..Default::default() }).unwrap();
+            let got = vector_list(&ix.conn, &q, &f).unwrap();
+            let want = exact_scan(&ix.conn, &q, &f);
+            assert_eq!(got.len(), want.len());
+            assert_eq!(got.len(), if folder == "INBOX" { KNN_K } else { 1 });
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.0, w.0);
+                assert!((g.1 - w.1).abs() < 1e-5);
+            }
+        }
+    }
+
+    /// Times the meaning-list paths on a synthetic index of random unit vectors in a
+    /// temporary directory. Not part of the normal run:
+    /// `BENCH_CHUNKS=100000 cargo test --release bench_vector_paths -- --ignored --nocapture`
+    /// (BENCH_SLOW=1 also times the exact scan on the wide folders: seconds per search).
+    #[test]
+    #[ignore]
+    fn bench_vector_paths() {
+        const DIM: usize = 1024;
+        let chunks: usize = std::env::var("BENCH_CHUNKS").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut unit = move || {
+            let mut v: Vec<f32> = (0..DIM)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 11) as f32 / (1u64 << 53) as f32 - 0.5
+                })
+                .collect();
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter_mut().for_each(|x| *x /= n);
+            v
+        };
+        let mut q = unit();
+        let ix = TestIndex::new(std::mem::take(&mut q));
+        let q = unit();
+        let t = std::time::Instant::now();
+        ix.conn.execute_batch("BEGIN").unwrap();
+        // Two chunks per message: 1% of messages in .Small, 20% in .Mid, the rest in INBOX.
+        for m in 0..chunks / 2 {
+            let folder = match m % 100 {
+                0 => ".Small",
+                1..=20 => ".Mid",
+                _ => "INBOX",
+            };
+            let id = format!("m{m}");
+            ix.add(&Msg { folder, ..Msg::new(&id, vec![("a".into(), unit()), ("b".into(), unit())]) });
+        }
+        ix.conn.execute_batch("COMMIT").unwrap();
+        println!("built {chunks} chunks in {:?}", t.elapsed());
+        let bound = |folder: Option<&str>| {
+            BoundFilters::new(&ix.conn, &Filters { folder: folder.map(String::from), ..Default::default() }).unwrap()
+        };
+        let time = |label: &str, run: &dyn Fn() -> usize| {
+            run(); // warm the cache
+            let runs = 5;
+            let t = std::time::Instant::now();
+            for _ in 0..runs {
+                assert!(run() > 0);
+            }
+            println!("{label}: {:?} per search", t.elapsed() / runs);
+        };
+        let conn = &ix.conn;
+        let q = &q;
+        time("no filter, KNN k=100", &|| vector_list(conn, q, &bound(None)).unwrap().len());
+        for (folder, share) in [(".Small", "1%"), (".Mid", "20%"), ("INBOX", "79%")] {
+            let f = bound(Some(folder));
+            time(&format!("{folder} ({share} of chunks), KNN with rowid IN"), &|| {
+                vector_list(conn, q, &f).unwrap().len()
+            });
+            if folder == ".Small" || std::env::var("BENCH_SLOW").is_ok() {
+                time(&format!("{folder} ({share} of chunks), exact scan with vec_distance_L2"), &|| {
+                    exact_scan(conn, q, &f).len()
+                });
+            }
+        }
     }
 
     #[test]

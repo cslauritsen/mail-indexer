@@ -203,8 +203,12 @@ ingress:
   whose file is gone.
 - Quoted replies and signatures are dropped before chunking (about 1200 characters, at most
   8 chunks per message). Subject and sender are added to the text that gets embedded.
-- Search runs a vector query and an FTS5 query (100 candidates each), fuses the ranks,
-  then applies the date and sender filters. The fusion is weighted Reciprocal Rank Fusion:
+- Search runs a vector query and an FTS5 query (100 candidates each) and fuses the ranks.
+  The date, sender and folder filters apply inside both queries, so each returns its best
+  100 chunks among the mail that passes them, and a narrow search (one small folder, one
+  week years ago) finds its matches even when they are nowhere near the top of the whole
+  mailbox. The vector query hands the passing chunks to sqlite-vec as a `rowid IN (…)`
+  pre-filter, which stays exact. The fusion is weighted Reciprocal Rank Fusion:
   rank r of a list adds weight / (60 + r). The meaning list has weight 1. The keyword list
   first requires every search word (weight 1); if nothing matches it steps down to "most"
   of the words, at least 60% of them (weight 0.5), and stops there: a weaker keyword match
