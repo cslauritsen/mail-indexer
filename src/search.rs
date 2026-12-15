@@ -18,8 +18,11 @@ const KW_WEIGHT_MOST: f64 = 0.5;
 /// "Most" means at least this share of the words. Below it the keyword list is weak
 /// evidence and is not used at all (the fallback stops before running such a query).
 const KW_MOST_SHARE: f64 = 0.6;
-/// Vector hits farther than this are dropped (override with MAX_DIST).
-const MAX_VEC_DIST: f64 = f64::INFINITY;
+/// Vector hits farther than this (L2 distance) are dropped; override with MAX_DIST.
+/// Vectors are unit length, so cosine similarity = 1 - d²/2: 1.3 keeps everything down to
+/// a similarity of about 0.15, which only removes clearly unrelated chunks. Calibrate it
+/// on the real index (see the README).
+pub const MAX_VEC_DIST: f64 = 1.3;
 
 /// Optional filters. Dates are YYYY-MM-DD (or YYYY-MM-DD HH:MM:SS, UTC); `to` is exclusive.
 #[derive(Default, Clone)]
@@ -42,6 +45,75 @@ pub struct Hit {
     /// Maildir filename without the ':2,FLAGS' suffix.
     pub maildir_name: String,
     pub snippet: String,
+    /// 0 to 1, higher is better. See `Results::scorer` for what it means.
+    pub score: f64,
+    /// L2 distance of the hit's best chunk to the query, when that chunk was in the
+    /// meaning list. Comparable from one query to the next, unlike the RRF score.
+    pub distance: Option<f64>,
+}
+
+/// What the scores of a search mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scorer {
+    /// Fused rank score divided by the best possible one (top of both lists). Says how a hit
+    /// compares with the other hits of the same search, not how relevant it is.
+    Rrf,
+}
+
+impl Scorer {
+    pub fn name(self) -> &'static str {
+        match self {
+            Scorer::Rrf => "rrf",
+        }
+    }
+}
+
+pub struct Results {
+    pub hits: Vec<Hit>,
+    pub scorer: Scorer,
+}
+
+/// Search settings that are not filters.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Drop hits whose score is below this (0 to 1). None keeps every hit.
+    pub min_score: Option<f64>,
+    /// Drop vector hits farther than this.
+    pub max_dist: f64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            min_score: None,
+            max_dist: MAX_VEC_DIST,
+        }
+    }
+}
+
+impl Options {
+    /// Defaults, with `MAX_DIST` from the environment when it is set.
+    pub fn from_env() -> Result<Self> {
+        let mut o = Options::default();
+        if let Ok(v) = std::env::var("MAX_DIST") {
+            o.max_dist = v
+                .trim()
+                .parse()
+                .ok()
+                .filter(|d: &f64| *d > 0.0)
+                .ok_or_else(|| anyhow!("MAX_DIST must be a positive number"))?;
+        }
+        Ok(o)
+    }
+}
+
+/// Checks a --min-score value: a number from 0 to 1.
+pub fn parse_min_score(s: &str) -> Result<f64> {
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..=1.0).contains(v))
+        .ok_or_else(|| anyhow!("--min-score must be a number from 0 to 1"))
 }
 
 /// Most search words sent to FTS5. With more, the longest are kept (long words are the rare ones).
@@ -187,6 +259,12 @@ pub fn keyword_weight(k: usize, n: usize) -> Option<f64> {
 /// Weighted Reciprocal Rank Fusion. Each list is ranked best first; an id at rank r
 /// (from 1) of a list with weight w gains w / (RRF_K + r). Returns ids by descending
 /// score; ties keep the order in which the ids were first seen.
+/// The best fused score possible: rank 1 of both lists at full weight. Scores are divided
+/// by it, so 1.0 means "top of both lists" and about 0.5 "top of one list".
+pub fn best_possible_score() -> f64 {
+    (VEC_WEIGHT + KW_WEIGHT_ALL) / (RRF_K + 1.0)
+}
+
 pub fn fuse(lists: &[(&[i64], f64)]) -> Vec<(i64, f64)> {
     let mut pos: HashMap<i64, usize> = HashMap::new();
     let mut out: Vec<(i64, f64)> = Vec::new();
@@ -235,7 +313,8 @@ pub fn search(
     query: &str,
     filters: &Filters,
     limit: usize,
-) -> Result<Vec<Hit>> {
+    opts: &Options,
+) -> Result<Results> {
     let date_from = filters
         .from
         .as_deref()
@@ -254,10 +333,8 @@ pub fn search(
     // 1. Semantic ranking.
     let qvec = embed::embed(cfg, &[query.to_string()], Kind::Query)?.remove(0);
     let mut vec_ids: Vec<i64> = Vec::new();
-    let max_dist: f64 = std::env::var("MAX_DIST")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(MAX_VEC_DIST);
+    let mut dist_of: HashMap<i64, f64> = HashMap::new();
+    let max_dist = opts.max_dist;
     let debug = std::env::var("SEARCH_DEBUG").is_ok();
     {
         let sql = format!(
@@ -274,6 +351,7 @@ pub fn search(
             }
             if dist <= max_dist {
                 vec_ids.push(id);
+                dist_of.insert(id, dist);
             }
         }
     }
@@ -308,6 +386,12 @@ pub fn search(
         }
     }
 
+    // A chunk found by keywords alone has no distance to vouch for it: keep it only when
+    // every search word matched (such as an invoice number), not on a partial match.
+    if fts_weight < KW_WEIGHT_ALL {
+        fts_ids.retain(|id| dist_of.contains_key(id));
+    }
+
     // 3. Weighted Reciprocal Rank Fusion.
     let ranked = fuse(&[(&vec_ids, VEC_WEIGHT), (&fts_ids, fts_weight)]);
     if debug {
@@ -329,7 +413,12 @@ pub fn search(
     )?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut hits: Vec<Hit> = Vec::new();
-    for (chunk_id, _) in ranked {
+    let best = best_possible_score();
+    for (chunk_id, fused) in ranked {
+        let score = (fused / best).clamp(0.0, 1.0);
+        if opts.min_score.is_some_and(|m| score < m) {
+            break; // descending order: every later hit is lower
+        }
         let row = st
             .query_row(params![chunk_id, date_from, date_to, sender_pat, filters.folder], |r| {
                 Ok(Hit {
@@ -341,6 +430,8 @@ pub fn search(
                     folder: r.get::<_, String>(5)?,
                     snippet: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
                     maildir_name: r.get::<_, String>(7)?,
+                    score,
+                    distance: dist_of.get(&chunk_id).copied(),
                 })
             })
             .optional()?;
@@ -354,7 +445,10 @@ pub fn search(
         }
     }
     tracing::debug!(vector = vec_ids.len(), text = fts_ids.len(), hits = hits.len(), "search done");
-    Ok(hits)
+    Ok(Results {
+        hits,
+        scorer: Scorer::Rrf,
+    })
 }
 
 #[cfg(test)]
@@ -473,8 +567,8 @@ mod tests {
         for i in 0..4 {
             ix.add(&Msg::new(&format!("m{i}"), vec![("nothing".into(), at_angle(0.45 + i as f32 * 0.1))]));
         }
-        let with_words = search(&ix.conn, &ix.cfg, "alpha bravo charlie delta echo", &Filters::default(), 10).unwrap();
-        let meaning_only = search(&ix.conn, &ix.cfg, "what is this", &Filters::default(), 10).unwrap();
+        let with_words = search(&ix.conn, &ix.cfg, "alpha bravo charlie delta echo", &Filters::default(), 10, &Options::default()).unwrap().hits;
+        let meaning_only = search(&ix.conn, &ix.cfg, "what is this", &Filters::default(), 10, &Options::default()).unwrap().hits;
         assert_eq!(ids(&with_words), ids(&meaning_only));
         assert_eq!(with_words.len(), 8);
     }
@@ -484,8 +578,81 @@ mod tests {
         let ix = TestIndex::new(at_angle(0.0));
         ix.add(&Msg::new("near", vec![("unrelated words".into(), at_angle(0.1))]));
         ix.add(&Msg::new("both", vec![("facture septembre".into(), at_angle(0.2))]));
-        let hits = search(&ix.conn, &ix.cfg, "facture septembre", &Filters::default(), 10).unwrap();
+        let hits = search(&ix.conn, &ix.cfg, "facture septembre", &Filters::default(), 10, &Options::default()).unwrap().hits;
         assert_eq!(ids(&hits), vec!["both", "near"]);
+    }
+
+    fn run(ix: &TestIndex, q: &str, opts: &Options) -> Vec<Hit> {
+        search(&ix.conn, &ix.cfg, q, &Filters::default(), 10, opts).unwrap().hits
+    }
+
+    #[test]
+    fn scores_are_normalised_and_descending() {
+        let ix = TestIndex::new(at_angle(0.0));
+        ix.add(&Msg::new("top", vec![("facture septembre".into(), at_angle(0.0))]));
+        for i in 0..5 {
+            ix.add(&Msg::new(&format!("m{i}"), vec![("autre".into(), at_angle(0.1 + i as f32 * 0.1))]));
+        }
+        let r = search(&ix.conn, &ix.cfg, "facture septembre", &Filters::default(), 10, &Options::default()).unwrap();
+        assert_eq!(r.scorer, Scorer::Rrf);
+        assert_eq!(r.hits.len(), 6);
+        // Rank 1 of both lists: the best possible score.
+        assert_eq!(r.hits[0].id, "top");
+        assert!((r.hits[0].score - 1.0).abs() < 1e-9);
+        // Rank 2 of the meaning list only: a little under one half.
+        assert!(r.hits[1].score > 0.45 && r.hits[1].score < 0.5);
+        assert!(r.hits.windows(2).all(|w| w[0].score >= w[1].score));
+        assert!(r.hits.iter().all(|h| (0.0..=1.0).contains(&h.score)));
+        assert!(r.hits.iter().all(|h| h.distance.is_some()));
+        assert!(r.hits[0].distance.unwrap() < 1e-6);
+    }
+
+    #[test]
+    fn distance_cutoff_drops_far_chunks() {
+        let ix = TestIndex::new(at_angle(0.0));
+        // L2 distance of unit vectors at angle t is 2 sin(t / 2).
+        ix.add(&Msg::new("near", vec![("un".into(), at_angle(0.2))])); // 0.20
+        ix.add(&Msg::new("far", vec![("deux".into(), at_angle(1.2))])); // 1.13
+        let tight = Options { max_dist: 0.5, ..Default::default() };
+        assert_eq!(ids(&run(&ix, "rien", &tight)), vec!["near"]);
+        let tighter = Options { max_dist: 0.1, ..Default::default() };
+        assert!(run(&ix, "rien", &tighter).is_empty());
+        assert_eq!(run(&ix, "rien", &Options::default()).len(), 2);
+        // The default keeps cosine similarity down to about 0.15.
+        assert!((1.0 - MAX_VEC_DIST * MAX_VEC_DIST / 2.0 - 0.155).abs() < 0.01);
+    }
+
+    #[test]
+    fn keyword_only_hits_need_a_full_match() {
+        let ix = TestIndex::new(at_angle(0.0));
+        ix.add(&Msg::new("near", vec![("bonjour".into(), at_angle(0.1))]));
+        ix.add(&Msg::new("invoice", vec![("facture septembre 4711".into(), at_angle(1.5))]));
+        let tight = Options { max_dist: 0.5, ..Default::default() };
+        // Every word matched: kept although it is far in meaning, with no distance.
+        let hits = run(&ix, "facture 4711", &tight);
+        // Rank 1 of one list each: a tie, the meaning list's hit first.
+        assert_eq!(ids(&hits), vec!["near", "invoice"]);
+        assert!(hits[1].distance.is_none());
+        // 2 of 3 words: a partial match alone does not get a far chunk in.
+        assert_eq!(ids(&run(&ix, "facture septembre octobre", &tight)), vec!["near"]);
+    }
+
+    #[test]
+    fn min_score_drops_weaker_hits() {
+        let ix = TestIndex::new(at_angle(0.0));
+        ix.add(&Msg::new("top", vec![("facture septembre".into(), at_angle(0.0))]));
+        ix.add(&Msg::new("other", vec![("autre".into(), at_angle(0.1))]));
+        let opts = Options { min_score: Some(0.9), ..Default::default() };
+        let hits = run(&ix, "facture septembre", &opts);
+        assert_eq!(ids(&hits), vec!["top"]);
+        assert!(hits.iter().all(|h| h.score >= 0.9));
+        assert_eq!(parse_min_score("0.9").unwrap(), 0.9);
+        assert_eq!(parse_min_score("0").unwrap(), 0.0);
+        assert_eq!(parse_min_score("1").unwrap(), 1.0);
+        assert!(parse_min_score("2").is_err());
+        assert!(parse_min_score("-0.1").is_err());
+        assert!(parse_min_score("NaN").is_err());
+        assert!(parse_min_score("high").is_err());
     }
 
     #[test]

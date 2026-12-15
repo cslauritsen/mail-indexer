@@ -559,7 +559,8 @@ fn run_search(
         }
     }
 
-    let hits = search::search(&conn, &st.cfg.embed, &text, &filters, RESULT_LIMIT)?;
+    let opts = search::Options::from_env()?;
+    let hits = search::search(&conn, &st.cfg.embed, &text, &filters, RESULT_LIMIT, &opts)?.hits;
     Ok((hits, note))
 }
 

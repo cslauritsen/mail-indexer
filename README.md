@@ -38,22 +38,46 @@ mail-indexer reset --yes                # empty the index (needed when the embed
 | `EMBED_DIM` | `1024` | Vector size; must be supported by the model |
 | `EMBED_URL` | Voyage API (`http://localhost:11434/api/embed` for ollama) | Endpoint |
 | `EMBED_BATCH` | `64` | Texts per embedding request |
+| `MAX_DIST` | `1.3` | Search: chunks farther than this from the query (L2 distance) are dropped, see below |
 
 `search` and `status` open the database read-only and never create it. Search filters:
 `--from` and `--to` (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS` in UTC, `--to` exclusive), `--sender`,
 `--folder` (as stored: `INBOX` or a Maildir++ name such as `.Church`) and `--limit`.
+`--min-score F` (0 to 1) drops hits whose `score` is below `F`; without it nothing is dropped
+by score. A search can return fewer hits than `--limit`, or none (`no results`, or
+`"hits": []` with `--json`); that is a normal answer, with exit status 0.
 
 `search --json` prints one JSON object for other programs (the Maildir MCP server uses it).
 Put `--` before untrusted search text so that it is never read as an option
 (`mail-indexer search --json --limit 5 -- "$QUERY"`):
 
 ```json
-{"fingerprint": "voyage:voyage-4:1024",
+{"fingerprint": "voyage:voyage-4:1024", "scorer": "rrf",
  "hits": [{"id": "a3f9…", "folder": ".Church", "maildir_name": "1797220343.M336929P1206013.localhost,S=23114,W=23470",
-           "date": "2026-09-14T10:02:03Z", "from_name": "…", "from_addr": "…", "subject": "…", "snippet": "…"}]}
+           "date": "2026-09-14T10:02:03Z", "from_name": "…", "from_addr": "…", "subject": "…", "snippet": "…",
+           "score": 0.742, "distance": 0.8213}]}
 ```
 
 `folder` plus `maildir_name` (the filename without its `:2,FLAGS` suffix) locate the file.
+Hits are in descending `score` order. Fields may be added in later versions; none is renamed
+or removed.
+
+- `scorer` says what `score` means. `"rrf"`: the fused rank score divided by the best one
+  possible, so 1.0 means "first in both the meaning and the keyword list" and about 0.5
+  "first in one of them". It is derived from ranks: it says how a hit compares with the other
+  hits of the same search, not how relevant it is in absolute terms. A weak search still has
+  a top hit near 0.5.
+- `distance` is the L2 distance between the query vector and the hit's best chunk (0 is
+  identical; vectors are unit length, so cosine similarity = 1 − distance²/2). It is present
+  only when that chunk was found by meaning, and it is the number that means the same thing
+  from one query to the next.
+- What removes unrelated results is the distance cutoff `MAX_DIST` (default 1.3, cosine
+  similarity about 0.15, which only drops clearly unrelated chunks). A chunk found only by
+  its words has no distance; it is kept only when every search word matched (an invoice
+  number, for example). The right value depends on the embedding model. To calibrate it,
+  run a few queries with a known answer and a few that have none with
+  `SEARCH_DEBUG=1 RUST_LOG=debug` (logs the first 30 distances, never the text) or read
+  `distance` in `--json`, and set `MAX_DIST` between the two groups.
 `status --json` reports `ok`, `error`, both fingerprints, the message count and the last indexing
 time without calling the embedding API, and exits non-zero when the index cannot be searched.
 
@@ -184,7 +208,8 @@ ingress:
   rank r of a list adds weight / (60 + r). The meaning list has weight 1. The keyword list
   first requires every search word (weight 1); if nothing matches it steps down to "most"
   of the words, at least 60% of them (weight 0.5), and stops there: a weaker keyword match
-  is not used and the meaning list decides alone. The weights are constants at the top of
+  is not used and the meaning list decides alone. Vector hits beyond `MAX_DIST` are dropped
+  first, and a keyword-only hit needs a full match. The weights are constants at the top of
   `src/search.rs`. The FTS5 query leaves out English and French
   function words ("the", "how", "les", "pour", "où", …) and words addressed to the search
   box ("find", "email", "trouve", "courriel", …), compared without case or accents; when

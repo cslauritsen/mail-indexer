@@ -19,6 +19,7 @@
 //!   EMBED_DIM                  vector size (default 1024); must match the model
 //!   EMBED_BATCH                texts per embedding request (default 64)
 //! Search filters: --from YYYY-MM-DD  --to YYYY-MM-DD  --sender TEXT  --folder .Name  --limit N
+//! --min-score F (0 to 1) drops weaker hits; MAX_DIST sets the vector distance cutoff.
 //! (dates may also be "YYYY-MM-DD HH:MM:SS", UTC). --json prints machine-readable results.
 //! Web settings are documented in the README (BASE_URL, GOOGLE_CLIENT_ID, ...).
 
@@ -674,42 +675,57 @@ fn cmd_search(
     query: &str,
     filters: &search::Filters,
     limit: usize,
+    opts: &search::Options,
     json: bool,
 ) -> Result<()> {
     // Searching never writes, so it also works where the database is read-only.
     let conn = open_conn_ro(&cfg.db)?;
     check_fingerprint_ro(&conn, &cfg.embed)?;
-    let hits = search::search(&conn, &cfg.embed, query, filters, limit)?;
+    let results = search::search(&conn, &cfg.embed, query, filters, limit, opts)?;
+    print!("{}", search_output(&cfg.embed, &results, json));
+    Ok(())
+}
+
+/// What `search` prints: JSON for programs, or numbered lines for people.
+fn search_output(cfg: &EmbedConfig, results: &search::Results, json: bool) -> String {
     if json {
-        println!("{}", hits_json(&cfg.embed, &hits));
-        return Ok(());
+        return format!("{}\n", hits_json(cfg, results));
     }
-    if hits.is_empty() {
-        println!("no results");
+    if results.hits.is_empty() {
+        return "no results\n".to_string();
     }
-    for (i, h) in hits.iter().enumerate() {
-        println!(
-            "{}. [{}] {}  {} <{}>  ({})",
+    let mut out = String::new();
+    for (i, h) in results.hits.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. [{}] {}  {} <{}>  ({})  score {:.2}\n",
             i + 1,
             &h.id[..h.id.len().min(12)],
             h.date,
             h.from_name,
             h.from_addr,
-            h.folder
-        );
-        println!("   {}", h.subject);
-        println!("   {}", h.snippet);
+            h.folder,
+            h.score
+        ));
+        out.push_str(&format!("   {}\n", h.subject));
+        out.push_str(&format!("   {}\n", h.snippet));
     }
-    Ok(())
+    out
+}
+
+fn round_to(x: f64, decimals: i32) -> f64 {
+    let f = 10f64.powi(decimals);
+    (x * f).round() / f
 }
 
 /// Machine-readable search results, for other programs such as the Maildir MCP server.
 /// Dates are RFC 3339 in UTC. `folder` and `maildir_name` locate the file in the Maildir.
-fn hits_json(cfg: &EmbedConfig, hits: &[search::Hit]) -> serde_json::Value {
-    let hits: Vec<serde_json::Value> = hits
+/// This is a contract: fields may be added, never renamed or removed.
+fn hits_json(cfg: &EmbedConfig, results: &search::Results) -> serde_json::Value {
+    let hits: Vec<serde_json::Value> = results
+        .hits
         .iter()
         .map(|h| {
-            serde_json::json!({
+            let mut v = serde_json::json!({
                 "id": h.id,
                 "folder": h.folder,
                 "maildir_name": h.maildir_name,
@@ -718,10 +734,19 @@ fn hits_json(cfg: &EmbedConfig, hits: &[search::Hit]) -> serde_json::Value {
                 "from_addr": h.from_addr,
                 "subject": h.subject,
                 "snippet": h.snippet,
-            })
+                "score": round_to(h.score, 3),
+            });
+            if let Some(d) = h.distance {
+                v["distance"] = serde_json::json!(round_to(d, 4));
+            }
+            v
         })
         .collect();
-    serde_json::json!({ "fingerprint": cfg.fingerprint(), "hits": hits })
+    serde_json::json!({
+        "fingerprint": cfg.fingerprint(),
+        "scorer": results.scorer.name(),
+        "hits": hits,
+    })
 }
 
 /// Reports whether the index can be searched with the current settings, without calling
@@ -821,7 +846,7 @@ fn cmd_show(cfg: &Config, id_prefix: &str) -> Result<()> {
 fn usage() {
     eprintln!(
         "usage:\n  mail-indexer index [--force] [--maildir DIR] [--db FILE] [--skip .Junk,.Trash]\n  \
-         mail-indexer search \"text\" [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--sender TEXT] [--folder .Name] [--limit N] [--json]\n  \
+         mail-indexer search \"text\" [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--sender TEXT] [--folder .Name] [--limit N] [--min-score 0..1] [--json]\n  \
          mail-indexer status [--json]\n  \
          mail-indexer show <id-prefix> [--maildir DIR]\n  \
          mail-indexer serve [--maildir DIR] [--db FILE]\n  \
@@ -937,7 +962,19 @@ fn main() -> Result<()> {
                 sender: opts.get("sender").cloned(),
                 folder: opts.get("folder").cloned(),
             };
-            cmd_search(&cfg, &pos.join(" "), &filters, limit, opts.contains_key("json"))
+            let mut search_opts = search::Options::from_env()?;
+            search_opts.min_score = opts
+                .get("min-score")
+                .map(|s| search::parse_min_score(s))
+                .transpose()?;
+            cmd_search(
+                &cfg,
+                &pos.join(" "),
+                &filters,
+                limit,
+                &search_opts,
+                opts.contains_key("json"),
+            )
         }
         "status" => cmd_status(&cfg, opts.contains_key("json")),
         "show" => {
@@ -1033,12 +1070,37 @@ mod tests {
             folder: ".Church".into(),
             maildir_name: "1797220343.M1P2.host,S=10,W=12".into(),
             snippet: "Here is the invoice".into(),
+            score: 0.98765,
+            distance: Some(0.512345),
         };
-        let v = hits_json(&cfg, &[hit]);
+        let results = search::Results {
+            hits: vec![hit],
+            scorer: search::Scorer::Rrf,
+        };
+        let v = hits_json(&cfg, &results);
         assert_eq!(v["fingerprint"], "voyage:voyage-4:1024");
         assert_eq!(v["hits"][0]["date"], "2026-09-14T10:02:03Z");
         assert_eq!(v["hits"][0]["folder"], ".Church");
         assert_eq!(v["hits"][0]["maildir_name"], "1797220343.M1P2.host,S=10,W=12");
+        for field in ["id", "folder", "maildir_name", "date", "from_name", "from_addr", "subject", "snippet"] {
+            assert!(v["hits"][0][field].is_string(), "{field} must stay in the contract");
+        }
+        assert_eq!(v["scorer"], "rrf");
+        assert_eq!(v["hits"][0]["score"], 0.988);
+        assert_eq!(v["hits"][0]["distance"], 0.5123);
+    }
+
+    #[test]
+    fn empty_results_print_no_results_or_empty_hits() {
+        let cfg = embed_cfg("voyage", "voyage-4", 1024, "");
+        let empty = search::Results {
+            hits: Vec::new(),
+            scorer: search::Scorer::Rrf,
+        };
+        assert_eq!(search_output(&cfg, &empty, false), "no results\n");
+        let v: serde_json::Value = serde_json::from_str(&search_output(&cfg, &empty, true)).unwrap();
+        assert_eq!(v["hits"], serde_json::json!([]));
+        assert_eq!(v["scorer"], "rrf");
     }
 
     /// Builds a tiny index, then searches it read-only through a fake Ollama server.
@@ -1101,19 +1163,19 @@ mod tests {
         check_fingerprint_ro(&conn, &cfg).unwrap();
         assert!(conn.execute("DELETE FROM messages", []).is_err(), "connection must be read-only");
 
-        let all = search::search(&conn, &cfg, "facture septembre", &Default::default(), 10).unwrap();
+        let all = search::search(&conn, &cfg, "facture septembre", &Default::default(), 10, &Default::default()).unwrap().hits;
         assert_eq!(all.len(), 2);
         // Only stop words: no keyword terms, the meaning list still answers.
         assert!(search::fts_terms("where are the messages from").is_empty());
         let meaning_only =
-            search::search(&conn, &cfg, "where are the messages from", &Default::default(), 10).unwrap();
+            search::search(&conn, &cfg, "where are the messages from", &Default::default(), 10, &Default::default()).unwrap().hits;
         assert_eq!(meaning_only.len(), 2);
 
         let filters = search::Filters {
             folder: Some(".Church".into()),
             ..Default::default()
         };
-        let church = search::search(&conn, &cfg, "facture septembre", &filters, 10).unwrap();
+        let church = search::search(&conn, &cfg, "facture septembre", &filters, 10, &Default::default()).unwrap().hits;
         assert_eq!(church.len(), 1);
         assert_eq!(church[0].folder, ".Church");
         assert_eq!(church[0].maildir_name, "222.M2.host");
