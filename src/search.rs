@@ -4,9 +4,20 @@ use crate::embed::{self, EmbedConfig, Kind};
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
 
 const KNN_K: usize = 100;
+/// Reciprocal Rank Fusion constant: a list's rank r adds weight / (RRF_K + r).
 const RRF_K: f64 = 60.0;
+/// Weight of the meaning (vector) list in the fusion.
+const VEC_WEIGHT: f64 = 1.0;
+/// Weight of the keyword list when every search word matched: strong evidence.
+const KW_WEIGHT_ALL: f64 = 1.0;
+/// Weight of the keyword list when it had to fall back to "most" of the words.
+const KW_WEIGHT_MOST: f64 = 0.5;
+/// "Most" means at least this share of the words. Below it the keyword list is weak
+/// evidence and is not used at all (the fallback stops before running such a query).
+const KW_MOST_SHARE: f64 = 0.6;
 /// Vector hits farther than this are dropped (override with MAX_DIST).
 const MAX_VEC_DIST: f64 = f64::INFINITY;
 
@@ -159,6 +170,43 @@ pub fn fts_any_k(terms: &[String], k: usize) -> String {
     out.join(" OR ")
 }
 
+/// Fusion weight of a keyword list whose chunks matched `k` of the `n` search words, or
+/// `None` when that match is too weak to use. A one-word query is a full match.
+pub fn keyword_weight(k: usize, n: usize) -> Option<f64> {
+    if n == 0 || k == 0 {
+        None
+    } else if k >= n {
+        Some(KW_WEIGHT_ALL)
+    } else if k as f64 / n as f64 >= KW_MOST_SHARE {
+        Some(KW_WEIGHT_MOST)
+    } else {
+        None
+    }
+}
+
+/// Weighted Reciprocal Rank Fusion. Each list is ranked best first; an id at rank r
+/// (from 1) of a list with weight w gains w / (RRF_K + r). Returns ids by descending
+/// score; ties keep the order in which the ids were first seen.
+pub fn fuse(lists: &[(&[i64], f64)]) -> Vec<(i64, f64)> {
+    let mut pos: HashMap<i64, usize> = HashMap::new();
+    let mut out: Vec<(i64, f64)> = Vec::new();
+    for (ids, weight) in lists {
+        for (rank, id) in ids.iter().enumerate() {
+            let add = weight / (RRF_K + rank as f64 + 1.0);
+            match pos.entry(*id) {
+                Entry::Occupied(e) => out[*e.get()].1 += add,
+                Entry::Vacant(e) => {
+                    e.insert(out.len());
+                    out.push((*id, add));
+                }
+            }
+        }
+    }
+    // Stable sort, so equal scores keep first-seen order.
+    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
 /// Escapes LIKE wildcards so that user text is matched literally (use with ESCAPE '\').
 pub fn escape_like(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -232,14 +280,16 @@ pub fn search(
 
     // 2. Full-text ranking.
     let mut fts_ids: Vec<i64> = Vec::new();
-    // Prefer messages with every word; step down to "any 2 words" if none,
-    // but never to a single word for a multi-word query.
+    let mut fts_weight = 0.0;
+    // Prefer chunks with every word; step down while "most" of the words still match
+    // (see keyword_weight), but never to a single word for a multi-word query.
     let terms = fts_terms(query);
-    let min_k = terms.len().min(2);
-    for k in (min_k..=terms.len()).rev() {
-        if k == 0 {
+    let n = terms.len();
+    let min_k = n.min(2);
+    for k in (min_k..=n).rev() {
+        let Some(weight) = keyword_weight(k, n) else {
             break;
-        }
+        };
         let q = fts_any_k(&terms, k);
         let mut st = conn.prepare(&format!(
             "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 \
@@ -250,19 +300,21 @@ pub fn search(
             fts_ids.push(r?);
         }
         if !fts_ids.is_empty() {
+            fts_weight = weight;
+            if debug {
+                tracing::debug!(matched = k, terms = n, weight, "keyword level");
+            }
             break;
         }
     }
 
-    // 3. Reciprocal Rank Fusion.
-    let mut score: HashMap<i64, f64> = HashMap::new();
-    for ids in [&vec_ids, &fts_ids] {
-        for (rank, id) in ids.iter().enumerate() {
-            *score.entry(*id).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+    // 3. Weighted Reciprocal Rank Fusion.
+    let ranked = fuse(&[(&vec_ids, VEC_WEIGHT), (&fts_ids, fts_weight)]);
+    if debug {
+        for (n, (id, score)) in ranked.iter().take(30).enumerate() {
+            tracing::debug!(rank = n, chunk = id, score, "fused hit");
         }
     }
-    let mut ranked: Vec<(i64, f64)> = score.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     // 4. Apply filters, keep the best chunk per message.
     let mut st = conn.prepare(
@@ -368,6 +420,72 @@ mod tests {
         let t = fts_terms("aaa bbb ccc ddd eee fff ggg hhh iii");
         assert_eq!(t.len(), 8);
         assert_eq!(t[7], "\"hhh\"");
+    }
+
+    #[test]
+    fn keyword_weight_follows_the_match_level() {
+        assert_eq!(keyword_weight(2, 2), Some(1.0));
+        assert_eq!(keyword_weight(1, 1), Some(1.0));
+        assert_eq!(keyword_weight(4, 5), Some(0.5));
+        assert_eq!(keyword_weight(3, 5), Some(0.5));
+        assert_eq!(keyword_weight(2, 5), None);
+        assert_eq!(keyword_weight(2, 6), None);
+        assert_eq!(keyword_weight(0, 0), None);
+    }
+
+    #[test]
+    fn fuse_adds_agreeing_lists() {
+        // 2 is at rank 2 in both lists, 1 and 3 at rank 1 of one list only.
+        let fused = fuse(&[(&[1, 2], 1.0), (&[3, 2], 1.0)]);
+        assert_eq!(fused[0].0, 2);
+        // Same rank in one list only: tie, first seen first.
+        let fused = fuse(&[(&[1], 1.0), (&[3], 1.0)]);
+        assert_eq!(fused.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(fused[0].1, fused[1].1);
+    }
+
+    #[test]
+    fn fuse_weights_the_keyword_list() {
+        let fused = fuse(&[(&[3], 0.5), (&[1], 1.0)]);
+        assert_eq!(fused.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 3]);
+        assert!((fused[1].1 - 0.5 / 61.0).abs() < 1e-12);
+        // A zero-weight list adds nothing and changes no order.
+        let fused = fuse(&[(&[1, 2], 1.0), (&[2], 0.0)]);
+        assert_eq!(fused.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    use crate::testutil::{at_angle, Msg, TestIndex};
+
+    fn ids(hits: &[Hit]) -> Vec<String> {
+        hits.iter().map(|h| h.id.clone()).collect()
+    }
+
+    #[test]
+    fn weak_keyword_matches_are_dropped() {
+        let ix = TestIndex::new(at_angle(0.0));
+        // Five search words; no chunk holds more than two of them.
+        let words = ["alpha", "bravo", "charlie", "delta", "echo"];
+        for (i, pair) in [(0, 1), (2, 3), (1, 4), (3, 4)].iter().enumerate() {
+            let text = format!("{} and {}", words[pair.0], words[pair.1]);
+            // The farther in meaning, the more likely a keyword boost would reorder them.
+            ix.add(&Msg::new(&format!("kw{i}"), vec![(text, at_angle(0.5 + i as f32 * 0.1))]));
+        }
+        for i in 0..4 {
+            ix.add(&Msg::new(&format!("m{i}"), vec![("nothing".into(), at_angle(0.45 + i as f32 * 0.1))]));
+        }
+        let with_words = search(&ix.conn, &ix.cfg, "alpha bravo charlie delta echo", &Filters::default(), 10).unwrap();
+        let meaning_only = search(&ix.conn, &ix.cfg, "what is this", &Filters::default(), 10).unwrap();
+        assert_eq!(ids(&with_words), ids(&meaning_only));
+        assert_eq!(with_words.len(), 8);
+    }
+
+    #[test]
+    fn full_keyword_match_lifts_a_chunk() {
+        let ix = TestIndex::new(at_angle(0.0));
+        ix.add(&Msg::new("near", vec![("unrelated words".into(), at_angle(0.1))]));
+        ix.add(&Msg::new("both", vec![("facture septembre".into(), at_angle(0.2))]));
+        let hits = search(&ix.conn, &ix.cfg, "facture septembre", &Filters::default(), 10).unwrap();
+        assert_eq!(ids(&hits), vec!["both", "near"]);
     }
 
     #[test]

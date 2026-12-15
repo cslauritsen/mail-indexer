@@ -27,6 +27,8 @@ mod embed;
 mod nl;
 mod search;
 mod telemetry;
+#[cfg(test)]
+mod testutil;
 mod web;
 
 use anyhow::{anyhow, bail, Context, Result};

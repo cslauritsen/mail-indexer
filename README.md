@@ -180,7 +180,12 @@ ingress:
 - Quoted replies and signatures are dropped before chunking (about 1200 characters, at most
   8 chunks per message). Subject and sender are added to the text that gets embedded.
 - Search runs a vector query and an FTS5 query (100 candidates each), fuses the ranks,
-  then applies the date and sender filters. The FTS5 query leaves out English and French
+  then applies the date and sender filters. The fusion is weighted Reciprocal Rank Fusion:
+  rank r of a list adds weight / (60 + r). The meaning list has weight 1. The keyword list
+  first requires every search word (weight 1); if nothing matches it steps down to "most"
+  of the words, at least 60% of them (weight 0.5), and stops there: a weaker keyword match
+  is not used and the meaning list decides alone. The weights are constants at the top of
+  `src/search.rs`. The FTS5 query leaves out English and French
   function words ("the", "how", "les", "pour", "où", …) and words addressed to the search
   box ("find", "email", "trouve", "courriel", …), compared without case or accents; when
   more than 8 words remain it keeps the 8 longest. A query made only of such words is
