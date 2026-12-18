@@ -104,8 +104,9 @@
     - name: Stop here on the first run
       ansible.builtin.debug:
         msg: >-
-          Installed {{ env_file }} from the template. Edit it on the server (Voyage and Google
-          keys, BASE_URL, ALLOWED_EMAILS), then run this playbook again to start the services.
+          Installed {{ env_file }} from the template. Edit it on the server (Voyage key,
+          ALLOWED_EMAILS, and CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD, or AUTH_MODE=google_oidc
+          with BASE_URL and the Google keys), then run this playbook again to start the services.
       when: env_template.changed
 
     - name: Enable and start the web application and indexing units

@@ -712,6 +712,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "ring",
  "rusqlite",
  "serde_json",
  "sha2",

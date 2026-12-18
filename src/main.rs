@@ -25,14 +25,15 @@
 //! Web settings are documented in the README (BASE_URL, GOOGLE_CLIENT_ID, ...).
 
 mod auth;
+mod cf_access;
 mod embed;
 mod nl;
 mod rerank;
 mod search;
 mod telemetry;
-mod text;
 #[cfg(test)]
 mod testutil;
+mod text;
 mod web;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -305,7 +306,10 @@ fn parse_file(path: &Path) -> Result<Parsed> {
     let subject = msg.subject().unwrap_or("").to_string();
     let body = match msg.body_text(0) {
         Some(t) => t.to_string(),
-        None => msg.body_html(0).map(|h| text::strip_html(&h)).unwrap_or_default(),
+        None => msg
+            .body_html(0)
+            .map(|h| text::strip_html(&h))
+            .unwrap_or_default(),
     };
     // Invisible padding (preheaders) and odd spaces go before the snippet and the chunks.
     let body = text::clean_text(&body);
@@ -609,8 +613,8 @@ fn cmd_index(cfg: &Config, force: bool) -> Result<()> {
         }
         v
     };
-    let total: usize = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))?
-        as usize;
+    let total: usize =
+        conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))? as usize;
     if !force && removal_blocked(gone.len(), total) {
         tracing::error!(
             gone = gone.len(),
@@ -761,8 +765,15 @@ fn cmd_status(cfg: &Config, json: bool) -> Result<()> {
     } else {
         println!("Database:     {}", cfg.db.display());
         println!("Messages:     {messages}");
-        println!("Last indexed: {}", last_indexed.as_deref().unwrap_or("never"));
-        println!("Embeddings:   {} (index: {})", cfg.embed.fingerprint(), stored.as_deref().unwrap_or("none"));
+        println!(
+            "Last indexed: {}",
+            last_indexed.as_deref().unwrap_or("never")
+        );
+        println!(
+            "Embeddings:   {} (index: {})",
+            cfg.embed.fingerprint(),
+            stored.as_deref().unwrap_or("none")
+        );
     }
     check.map(|_| ())
 }
@@ -1067,9 +1078,24 @@ mod tests {
         assert_eq!(v["fingerprint"], "voyage:voyage-4:1024");
         assert_eq!(v["hits"][0]["date"], "2026-09-14T10:02:03Z");
         assert_eq!(v["hits"][0]["folder"], ".Church");
-        assert_eq!(v["hits"][0]["maildir_name"], "1797220343.M1P2.host,S=10,W=12");
-        for field in ["id", "folder", "maildir_name", "date", "from_name", "from_addr", "subject", "snippet"] {
-            assert!(v["hits"][0][field].is_string(), "{field} must stay in the contract");
+        assert_eq!(
+            v["hits"][0]["maildir_name"],
+            "1797220343.M1P2.host,S=10,W=12"
+        );
+        for field in [
+            "id",
+            "folder",
+            "maildir_name",
+            "date",
+            "from_name",
+            "from_addr",
+            "subject",
+            "snippet",
+        ] {
+            assert!(
+                v["hits"][0][field].is_string(),
+                "{field} must stay in the contract"
+            );
         }
         assert_eq!(v["scorer"], "rrf");
         assert_eq!(v["hits"][0]["score"], 0.988);
@@ -1084,7 +1110,8 @@ mod tests {
             scorer: search::Scorer::Rrf,
         };
         assert_eq!(search_output(&cfg, &empty, false), "no results\n");
-        let v: serde_json::Value = serde_json::from_str(&search_output(&cfg, &empty, true)).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&search_output(&cfg, &empty, true)).unwrap();
         assert_eq!(v["hits"], serde_json::json!([]));
         assert_eq!(v["scorer"], "rrf");
     }
@@ -1110,7 +1137,8 @@ mod tests {
         let _ = fs::remove_file(&db);
         {
             let conn = open_conn(&db).unwrap();
-            conn.execute_batch(&SCHEMA.replace("{DIM}", &DIM.to_string())).unwrap();
+            conn.execute_batch(&SCHEMA.replace("{DIM}", &DIM.to_string()))
+                .unwrap();
             check_fingerprint(&conn, &cfg).unwrap();
             for (n, (folder, name, word)) in [
                 ("INBOX", "111.M1.host", "septembre"),
@@ -1147,21 +1175,50 @@ mod tests {
 
         let conn = open_conn_ro(&db).unwrap();
         check_fingerprint_ro(&conn, &cfg).unwrap();
-        assert!(conn.execute("DELETE FROM messages", []).is_err(), "connection must be read-only");
+        assert!(
+            conn.execute("DELETE FROM messages", []).is_err(),
+            "connection must be read-only"
+        );
 
-        let all = search::search(&conn, &cfg, "facture septembre", &Default::default(), 10, &Default::default()).unwrap().hits;
+        let all = search::search(
+            &conn,
+            &cfg,
+            "facture septembre",
+            &Default::default(),
+            10,
+            &Default::default(),
+        )
+        .unwrap()
+        .hits;
         assert_eq!(all.len(), 2);
         // Only stop words: no keyword terms, the meaning list still answers.
         assert!(search::fts_terms("where are the messages from").is_empty());
-        let meaning_only =
-            search::search(&conn, &cfg, "where are the messages from", &Default::default(), 10, &Default::default()).unwrap().hits;
+        let meaning_only = search::search(
+            &conn,
+            &cfg,
+            "where are the messages from",
+            &Default::default(),
+            10,
+            &Default::default(),
+        )
+        .unwrap()
+        .hits;
         assert_eq!(meaning_only.len(), 2);
 
         let filters = search::Filters {
             folder: Some(".Church".into()),
             ..Default::default()
         };
-        let church = search::search(&conn, &cfg, "facture septembre", &filters, 10, &Default::default()).unwrap().hits;
+        let church = search::search(
+            &conn,
+            &cfg,
+            "facture septembre",
+            &filters,
+            10,
+            &Default::default(),
+        )
+        .unwrap()
+        .hits;
         assert_eq!(church.len(), 1);
         assert_eq!(church[0].folder, ".Church");
         assert_eq!(church[0].maildir_name, "222.M2.host");
@@ -1175,7 +1232,8 @@ mod tests {
 
     #[test]
     fn read_only_open_does_not_create_a_database() {
-        let missing = env::temp_dir().join(format!("mail-indexer-missing-{}.db", std::process::id()));
+        let missing =
+            env::temp_dir().join(format!("mail-indexer-missing-{}.db", std::process::id()));
         assert!(open_conn_ro(&missing).is_err());
         assert!(!missing.exists());
     }

@@ -2,7 +2,7 @@
 
 Indexes a Dovecot Maildir into one SQLite file (FTS5 for exact words, sqlite-vec for meaning),
 searches it with hybrid ranking (Reciprocal Rank Fusion), and serves a small web application
-with Google sign-in. Natural-language questions such as "the church treasurer's email about the
+behind Cloudflare Access (or with its own Google sign-in). Natural-language questions such as "the church treasurer's email about the
 September invoice" are understood by the Claude API.
 
 ## Requirements
@@ -10,7 +10,8 @@ September invoice" are understood by the Claude API.
 - Rust toolchain and a C compiler (SQLite and sqlite-vec are built from source)
 - A [Voyage AI](https://www.voyageai.com) API key for embeddings (hosted, nothing to run locally).
   A local Ollama server with `bge-m3` still works as an alternative.
-- For the web application: a Google OAuth client, and optionally an Anthropic API key
+- For the web application: a Cloudflare Access application (or a Google OAuth client), and
+  optionally an Anthropic API key
 
 ## Command line
 
@@ -117,9 +118,8 @@ rebuild. An index created by an earlier version (ollama, `bge-m3`) is recognised
 ## Web application
 
 ```
-export BASE_URL=https://mail.example.com
-export GOOGLE_CLIENT_ID=...
-export GOOGLE_CLIENT_SECRET=...
+export CF_ACCESS_TEAM_DOMAIN=yourteam.cloudflareaccess.com
+export CF_ACCESS_AUD=...                # the Access application's AUD tag
 export ALLOWED_EMAILS=you@example.com,partner@example.com
 export ANTHROPIC_API_KEY=...            # optional: enables natural-language interpretation
 mail-indexer serve                      # listens on 127.0.0.1:8080
@@ -127,9 +127,12 @@ mail-indexer serve                      # listens on 127.0.0.1:8080
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BASE_URL` | | Public URL, no trailing slash. Used for the Google redirect URI. |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | | Google OAuth client |
-| `ALLOWED_EMAILS` | | Comma-separated Google addresses that may sign in |
+| `AUTH_MODE` | `cloudflare_jwt` | `cloudflare_jwt`: trust the token Cloudflare Access adds to each request. `google_oidc`: Google sign-in in the application |
+| `ALLOWED_EMAILS` | | Comma-separated addresses that may use the application (checked in both modes) |
+| `CF_ACCESS_TEAM_DOMAIN` | | `cloudflare_jwt`: team domain, e.g. `yourteam.cloudflareaccess.com` |
+| `CF_ACCESS_AUD` | | `cloudflare_jwt`: Application Audience (AUD) tag of the Access application |
+| `BASE_URL` | | `google_oidc`: public URL, no trailing slash. Used for the Google redirect URI |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | | `google_oidc`: Google OAuth client |
 | `LISTEN` | `127.0.0.1:8080` | Address to bind |
 | `ANTHROPIC_API_KEY` | | Enables the "understand the sentence with Claude" option |
 | `ANTHROPIC_MODEL` | `claude-haiku-5-5` | Model used to interpret questions |
@@ -180,7 +183,18 @@ Only OTLP over HTTP/protobuf is supported (not gRPC). Each web request is a span
 `search`, `embed`, `rerank` and `interpret` spans. Search text and mail content are never recorded,
 only lengths and counts. Spans are flushed when a command exits.
 
-### Google setup
+### Cloudflare Access setup (`AUTH_MODE=cloudflare_jwt`)
+
+1. In Zero Trust, add a self-hosted Access application for the hostname, with a policy that
+   lets in your addresses (any identity provider works, Google included).
+2. Copy its **Application Audience (AUD) tag** into `CF_ACCESS_AUD`, and your team domain
+   (Zero Trust → Settings, "Team name and domain"; it is also the host of the Access login
+   page) into `CF_ACCESS_TEAM_DOMAIN`.
+3. Put the same addresses in `ALLOWED_EMAILS`: the application checks them again.
+
+The "Déconnexion" button goes to `/cdn-cgi/access/logout`, which ends the Access session.
+
+### Google setup (`AUTH_MODE=google_oidc`)
 
 1. In the Google Cloud console, create an OAuth client of type **Web application**.
 2. Add the authorized redirect URI `https://<your host>/auth/callback` (it must equal
@@ -204,7 +218,13 @@ ingress:
 
 ### Security notes
 
-- Only the Google accounts in `ALLOWED_EMAILS` get in, and only with a verified address.
+- With `cloudflare_jwt`, every request must carry a `Cf-Access-Jwt-Assertion` token signed with
+  one of the team's keys (RS256, keys fetched from `<team>/cdn-cgi/access/certs` and refreshed
+  hourly or when an unknown key id appears, at most every 30 seconds). Issuer, audience,
+  expiry and not-before (60 seconds of leeway) are checked, and the email must be in
+  `ALLOWED_EMAILS`. Requests that did not pass through Access, including ones from other
+  processes on the server, are refused and logged. There is no session in the application.
+- With `google_oidc`, only the Google accounts in `ALLOWED_EMAILS` get in, and only with a verified address.
   Sign-in uses the authorization code flow with PKCE, `state` and `nonce`.
 - The ID token comes straight from Google's token endpoint over TLS, so its signature is not
   checked (OpenID Connect Core 3.1.3.7, step 6). Issuer, audience, expiry, nonce and

@@ -8,6 +8,8 @@ anyhow = "1"
 base64 = "0.22"
 form_urlencoded = "1"
 mail-parser = "0.9"
+# Already in the tree through rustls; used directly to check Cloudflare Access tokens.
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sqlite-vec = "0.1"
 tiny_http = "0.12"

@@ -1,9 +1,10 @@
-//! Web application: Google sign-in, a search form and a message viewer.
+//! Web application: sign-in (Cloudflare Access or Google), a search form and a message viewer.
 //!
 //! Blocking server (tiny_http) with a small pool of worker threads. No JavaScript is served;
 //! messages are shown as escaped plain text.
 
 use crate::auth::{Auth, AuthConfig, SESSION_TTL_SECS};
+use crate::cf_access::{self, CfAccess, CfAccessConfig};
 use crate::nl;
 use crate::search::{self, Filters, Hit};
 use crate::Config;
@@ -46,16 +47,25 @@ pre.body{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;border-top:1px
 
 struct WebConfig {
     listen: String,
-    base_url: String,
+    /// Public URL; required for Google sign-in, only logged otherwise.
+    base_url: Option<String>,
     secure_cookie: bool,
     anthropic_key: Option<String>,
     anthropic_model: String,
 }
 
+/// How users are recognized, chosen with AUTH_MODE.
+enum Authn {
+    /// Trust the signed token Cloudflare Access adds to each request (the default).
+    Cloudflare(CfAccess),
+    /// Run Google sign-in in the application, with its own session cookie.
+    Google(Auth),
+}
+
 struct AppState {
     cfg: Config,
     wc: WebConfig,
-    auth: Auth,
+    authn: Authn,
 }
 
 fn env_required(name: &str) -> Result<String> {
@@ -66,10 +76,15 @@ fn env_required(name: &str) -> Result<String> {
 }
 
 /// Reads the web settings from the environment (secrets are never passed as flags).
-fn load_web_config() -> Result<(WebConfig, AuthConfig)> {
-    let base_url = env_required("BASE_URL")?.trim_end_matches('/').to_string();
-    if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
-        bail!("BASE_URL must start with https:// (or http:// for local tests)");
+fn load_web_config() -> Result<(WebConfig, Authn)> {
+    let base_url = match env::var("BASE_URL") {
+        Ok(v) if !v.trim().is_empty() => Some(v.trim().trim_end_matches('/').to_string()),
+        _ => None,
+    };
+    if let Some(u) = &base_url {
+        if !u.starts_with("https://") && !u.starts_with("http://") {
+            bail!("BASE_URL must start with https:// (or http:// for local tests)");
+        }
     }
     let allowed: Vec<String> = env_required("ALLOWED_EMAILS")?
         .split(',')
@@ -79,27 +94,51 @@ fn load_web_config() -> Result<(WebConfig, AuthConfig)> {
     if allowed.is_empty() {
         bail!("ALLOWED_EMAILS must list at least one address");
     }
+    let mode = env::var("AUTH_MODE").unwrap_or_default();
+    let authn = match mode.trim() {
+        "" | "cloudflare_jwt" => {
+            let need = |name: &str| {
+                env_required(name).map_err(|_| {
+                    anyhow!(
+                        "{name} must be set: AUTH_MODE is cloudflare_jwt (the default). \
+                         Set CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD, or AUTH_MODE=google_oidc"
+                    )
+                })
+            };
+            let team = need("CF_ACCESS_TEAM_DOMAIN")?;
+            let aud = need("CF_ACCESS_AUD")?;
+            Authn::Cloudflare(CfAccess::new(CfAccessConfig::new(&team, &aud, allowed)?))
+        }
+        "google_oidc" => {
+            let Some(base) = &base_url else {
+                bail!("BASE_URL must be set when AUTH_MODE is google_oidc");
+            };
+            Authn::Google(Auth::new(AuthConfig {
+                client_id: env_required("GOOGLE_CLIENT_ID")?,
+                client_secret: env_required("GOOGLE_CLIENT_SECRET")?,
+                redirect_uri: format!("{base}/auth/callback"),
+                allowed,
+            }))
+        }
+        other => bail!("AUTH_MODE must be cloudflare_jwt or google_oidc, not '{other}'"),
+    };
     let wc = WebConfig {
         listen: env::var("LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_string()),
-        secure_cookie: base_url.starts_with("https://"),
+        secure_cookie: base_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://")),
         anthropic_key: env::var("ANTHROPIC_API_KEY")
             .ok()
             .filter(|k| !k.trim().is_empty()),
         anthropic_model: env::var("ANTHROPIC_MODEL")
             .unwrap_or_else(|_| "claude-haiku-5-5".to_string()),
-        base_url: base_url.clone(),
+        base_url,
     };
-    let ac = AuthConfig {
-        client_id: env_required("GOOGLE_CLIENT_ID")?,
-        client_secret: env_required("GOOGLE_CLIENT_SECRET")?,
-        redirect_uri: format!("{base_url}/auth/callback"),
-        allowed,
-    };
-    Ok((wc, ac))
+    Ok((wc, authn))
 }
 
 pub(crate) fn serve(cfg: Config) -> Result<()> {
-    let (wc, ac) = load_web_config()?;
+    let (wc, authn) = load_web_config()?;
     {
         // Create the schema once and refuse to run against an index built with other embeddings.
         let conn = crate::open_db(&cfg)?;
@@ -108,17 +147,25 @@ pub(crate) fn serve(cfg: Config) -> Result<()> {
     if wc.anthropic_key.is_none() {
         tracing::warn!("ANTHROPIC_API_KEY is not set: natural-language interpretation is disabled");
     }
+    let auth_mode = match &authn {
+        Authn::Cloudflare(cf) => {
+            match cf.prefetch() {
+                Ok(n) => tracing::info!(issuer = cf.issuer(), keys = n, "Cloudflare Access keys loaded"),
+                Err(e) => tracing::warn!(
+                    "cannot fetch the Cloudflare Access keys yet (will retry on the first request): {e:#}"
+                ),
+            }
+            "cloudflare_jwt"
+        }
+        Authn::Google(_) => "google_oidc",
+    };
     let listen = wc.listen.clone();
-    let base_url = wc.base_url.clone();
-    let state = Arc::new(AppState {
-        cfg,
-        wc,
-        auth: Auth::new(ac),
-    });
+    let base_url = wc.base_url.clone().unwrap_or_default();
+    let state = Arc::new(AppState { cfg, wc, authn });
     let server = tiny_http::Server::http(listen.as_str())
         .map_err(|e| anyhow!("cannot listen on {listen}: {e}"))?;
     let server = Arc::new(server);
-    tracing::info!(%listen, %base_url, "listening");
+    tracing::info!(%listen, %base_url, auth_mode, "listening");
 
     let mut handles = Vec::new();
     for _ in 0..WORKERS {
@@ -277,15 +324,23 @@ fn handle(st: &AppState, request: tiny_http::Request) {
     );
     let _entered = span.enter();
     let sid = cookie.as_deref().and_then(|c| cookie_get(c, COOKIE_NAME));
-    let user = sid.as_deref().and_then(|s| st.auth.session_email(s));
+    let user = if path == "/healthz" {
+        None
+    } else {
+        current_user(st, &request, sid.as_deref())
+    };
+    let google = match &st.authn {
+        Authn::Google(a) => Some(a),
+        Authn::Cloudflare(_) => None,
+    };
 
-    let reply = match (is_get, is_post, path) {
-        (true, _, "/healthz") => Reply::text(200, "ok"),
-        (true, _, "/login") => page_login(st),
-        (true, _, "/auth/callback") => page_callback(st, &params),
-        (_, true, "/logout") => page_logout(st, sid.as_deref()),
-        (true, _, "/") => page_home(st, user.as_deref(), &params),
-        (true, _, p) if p.starts_with("/m/") => page_message(st, user.as_deref(), &p[3..]),
+    let reply = match (is_get, is_post, path, google) {
+        (true, _, "/healthz", _) => Reply::text(200, "ok"),
+        (true, _, "/login", Some(a)) => page_login(a),
+        (true, _, "/auth/callback", Some(a)) => page_callback(st, a, &params),
+        (_, true, "/logout", _) => page_logout(st, sid.as_deref()),
+        (true, _, "/", _) => page_home(st, user.as_deref(), &params),
+        (true, _, p, _) if p.starts_with("/m/") => page_message(st, user.as_deref(), &p[3..]),
         _ => error_page(404, user.as_deref(), "Page introuvable."),
     };
     span.record("http.status_code", reply.status);
@@ -295,6 +350,27 @@ fn handle(st: &AppState, request: tiny_http::Request) {
         tracing::info!(status = reply.status, "request");
     }
     send(request, reply);
+}
+
+/// The signed-in user's email: from the session cookie (Google) or the Access token.
+fn current_user(st: &AppState, request: &tiny_http::Request, sid: Option<&str>) -> Option<String> {
+    match &st.authn {
+        Authn::Google(a) => sid.and_then(|s| a.session_email(s)),
+        Authn::Cloudflare(cf) => match header_value(request, cf_access::TOKEN_HEADER) {
+            None => {
+                // Every request through Access carries the token: this one went around it.
+                tracing::warn!("request without a Cloudflare Access token");
+                None
+            }
+            Some(token) => match cf.verify(&token) {
+                Ok(email) => Some(email),
+                Err(e) => {
+                    tracing::warn!("Cloudflare Access token refused: {e:#}");
+                    None
+                }
+            },
+        },
+    }
 }
 
 // ---------------------------------------------------------------- HTML
@@ -427,8 +503,8 @@ fn render_results(hits: &[Hit]) -> String {
 
 // ---------------------------------------------------------------- pages
 
-fn page_login(st: &AppState) -> Reply {
-    match st.auth.login_url() {
+fn page_login(auth: &Auth) -> Reply {
+    match auth.login_url() {
         Ok(url) => Reply::redirect(&url),
         Err(e) => {
             tracing::error!("login failed: {e:#}");
@@ -437,7 +513,7 @@ fn page_login(st: &AppState) -> Reply {
     }
 }
 
-fn page_callback(st: &AppState, params: &[(String, String)]) -> Reply {
+fn page_callback(st: &AppState, auth: &Auth, params: &[(String, String)]) -> Reply {
     if !param(params, "error").is_empty() {
         return error_page(403, None, "Connexion annulée ou refusée par Google.");
     }
@@ -446,7 +522,7 @@ fn page_callback(st: &AppState, params: &[(String, String)]) -> Reply {
     if code.is_empty() || state.is_empty() {
         return error_page(400, None, "Requête de connexion invalide.");
     }
-    match st.auth.finish_login(code, state) {
+    match auth.finish_login(code, state) {
         Ok((sid, email)) => {
             tracing::info!(%email, "signed in");
             let secure = if st.wc.secure_cookie { "; Secure" } else { "" };
@@ -466,8 +542,13 @@ fn page_callback(st: &AppState, params: &[(String, String)]) -> Reply {
 }
 
 fn page_logout(st: &AppState, sid: Option<&str>) -> Reply {
+    let auth = match &st.authn {
+        Authn::Google(a) => a,
+        // Access owns the session: its logout page clears it.
+        Authn::Cloudflare(_) => return Reply::redirect(cf_access::LOGOUT_PATH),
+    };
     if let Some(sid) = sid {
-        st.auth.logout(sid);
+        auth.logout(sid);
     }
     let secure = if st.wc.secure_cookie { "; Secure" } else { "" };
     Reply::redirect("/").with_header(
@@ -478,6 +559,9 @@ fn page_logout(st: &AppState, sid: Option<&str>) -> Reply {
 
 fn page_home(st: &AppState, user: Option<&str>, params: &[(String, String)]) -> Reply {
     let Some(user) = user else {
+        if let Authn::Cloudflare(_) = st.authn {
+            return error_page(403, None, "Accès refusé.");
+        }
         let content = "<p>Cette application est privée.</p>\
                        <p><a class=\"btn\" href=\"/login\">Se connecter avec Google</a></p>";
         return Reply::html(200, layout("Connexion", None, content));
