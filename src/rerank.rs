@@ -38,7 +38,11 @@ impl RerankConfig {
             return None;
         }
         Some(RerankConfig {
-            url: if url.trim().is_empty() { DEFAULT_URL.to_string() } else { url.trim().to_string() },
+            url: if url.trim().is_empty() {
+                DEFAULT_URL.to_string()
+            } else {
+                url.trim().to_string()
+            },
             model: model.trim().to_string(),
             api_key: api_key.to_string(),
             top,
@@ -54,7 +58,12 @@ impl RerankConfig {
                 .parse()
                 .map_err(|_| anyhow!("RERANK_TOP must be a number"))?,
         };
-        Ok(Self::new(&var("RERANK_MODEL"), &var("RERANK_URL"), top, &var("VOYAGE_API_KEY")))
+        Ok(Self::new(
+            &var("RERANK_MODEL"),
+            &var("RERANK_URL"),
+            top,
+            &var("VOYAGE_API_KEY"),
+        ))
     }
 }
 
@@ -84,7 +93,8 @@ fn parse_response(resp: &Value, n: usize) -> Result<Vec<(usize, f64)>> {
     for item in data {
         let idx = item["index"]
             .as_u64()
-            .ok_or_else(|| anyhow!("missing 'index' in the rerank response"))? as usize;
+            .ok_or_else(|| anyhow!("missing 'index' in the rerank response"))?
+            as usize;
         let score = item["relevance_score"]
             .as_f64()
             .ok_or_else(|| anyhow!("missing 'relevance_score' in the rerank response"))?;

@@ -4,8 +4,8 @@ use crate::embed::{self, EmbedConfig, HttpStatus, Kind};
 use crate::rerank::{self, RerankConfig};
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
-use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 /// Chunks fetched per list. Each list is then collapsed to one entry per message, so this
 /// is larger than the number of messages it yields (a message has up to 8 chunks).
@@ -138,46 +138,373 @@ const MAX_TERMS: usize = 8;
 /// English function words and words people type at a search box. Lower case, diacritics
 /// removed (see `fold`), sorted: checked with a binary search.
 const STOP_EN: &[&str] = &[
-    "about", "above", "after", "again", "against", "all", "also", "although", "among", "and",
-    "another", "any", "anybody", "anyone", "anything", "are", "aren", "around", "because", "been",
-    "before", "being", "below", "between", "both", "but", "can", "cannot", "could", "couldn",
-    "did", "didn", "does", "doesn", "doing", "don", "done", "down", "during", "each", "either",
-    "else", "email", "emailed", "emails", "even", "ever", "every", "everyone", "everything",
-    "few", "find", "for", "from", "get", "give", "got", "had", "hadn", "has", "hasn", "have",
-    "haven", "having", "her", "here", "hers", "herself", "him", "himself", "his", "how",
-    "however", "into", "isn", "its", "itself", "just", "know", "let", "list", "look", "looking",
-    "mail", "mails", "may", "maybe", "message", "messages", "might", "mine", "more", "most",
-    "much", "must", "myself", "neither", "nor", "not", "nothing", "now", "off", "once", "one",
-    "ones", "only", "onto", "other", "others", "ought", "our", "ours", "ourselves", "out", "over",
-    "own", "please", "rather", "really", "same", "search", "sent", "shall", "she", "should",
-    "shouldn", "show", "since", "some", "somebody", "someone", "something", "such", "tell",
-    "than", "that", "the", "their", "theirs", "them", "themselves", "then", "there", "these",
-    "they", "this", "those", "though", "through", "thus", "till", "too", "toward", "towards",
-    "under", "until", "upon", "very", "want", "was", "wasn", "were", "weren", "what",
-    "whatever", "when", "whenever", "where", "whereas", "wherever", "whether", "which", "while",
-    "who", "whoever", "whom", "whose", "why", "will", "with", "within", "without", "won",
-    "would", "wouldn", "yet", "you", "your", "yours", "yourself", "yourselves",
+    "about",
+    "above",
+    "after",
+    "again",
+    "against",
+    "all",
+    "also",
+    "although",
+    "among",
+    "and",
+    "another",
+    "any",
+    "anybody",
+    "anyone",
+    "anything",
+    "are",
+    "aren",
+    "around",
+    "because",
+    "been",
+    "before",
+    "being",
+    "below",
+    "between",
+    "both",
+    "but",
+    "can",
+    "cannot",
+    "could",
+    "couldn",
+    "did",
+    "didn",
+    "does",
+    "doesn",
+    "doing",
+    "don",
+    "done",
+    "down",
+    "during",
+    "each",
+    "either",
+    "else",
+    "email",
+    "emailed",
+    "emails",
+    "even",
+    "ever",
+    "every",
+    "everyone",
+    "everything",
+    "few",
+    "find",
+    "for",
+    "from",
+    "get",
+    "give",
+    "got",
+    "had",
+    "hadn",
+    "has",
+    "hasn",
+    "have",
+    "haven",
+    "having",
+    "her",
+    "here",
+    "hers",
+    "herself",
+    "him",
+    "himself",
+    "his",
+    "how",
+    "however",
+    "into",
+    "isn",
+    "its",
+    "itself",
+    "just",
+    "know",
+    "let",
+    "list",
+    "look",
+    "looking",
+    "mail",
+    "mails",
+    "may",
+    "maybe",
+    "message",
+    "messages",
+    "might",
+    "mine",
+    "more",
+    "most",
+    "much",
+    "must",
+    "myself",
+    "neither",
+    "nor",
+    "not",
+    "nothing",
+    "now",
+    "off",
+    "once",
+    "one",
+    "ones",
+    "only",
+    "onto",
+    "other",
+    "others",
+    "ought",
+    "our",
+    "ours",
+    "ourselves",
+    "out",
+    "over",
+    "own",
+    "please",
+    "rather",
+    "really",
+    "same",
+    "search",
+    "sent",
+    "shall",
+    "she",
+    "should",
+    "shouldn",
+    "show",
+    "since",
+    "some",
+    "somebody",
+    "someone",
+    "something",
+    "such",
+    "tell",
+    "than",
+    "that",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "themselves",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "though",
+    "through",
+    "thus",
+    "till",
+    "too",
+    "toward",
+    "towards",
+    "under",
+    "until",
+    "upon",
+    "very",
+    "want",
+    "was",
+    "wasn",
+    "were",
+    "weren",
+    "what",
+    "whatever",
+    "when",
+    "whenever",
+    "where",
+    "whereas",
+    "wherever",
+    "whether",
+    "which",
+    "while",
+    "who",
+    "whoever",
+    "whom",
+    "whose",
+    "why",
+    "will",
+    "with",
+    "within",
+    "without",
+    "won",
+    "would",
+    "wouldn",
+    "yet",
+    "you",
+    "your",
+    "yours",
+    "yourself",
+    "yourselves",
 ];
 
 /// French function words and words people type at a search box, in the same form as `STOP_EN`.
 const STOP_FR: &[&str] = &[
-    "afficher", "affichez", "afin", "ainsi", "alors", "apres", "assez", "aucun", "aucune",
-    "aupres", "auquel", "aura", "aurait", "aussi", "autre", "autres", "aux", "avaient", "avais",
-    "avait", "avant", "avec", "avez", "aviez", "avions", "avoir", "avons", "ayant", "car", "ceci",
-    "cela", "celle", "celles", "celui", "ces", "cet", "cette", "ceux", "chaque", "cherche",
-    "chercher", "cherchez", "chez", "combien", "comme", "comment", "contre", "courriel",
-    "courriels", "dans", "deja", "depuis", "des", "desquelles", "desquels", "doit", "donc", "dont",
-    "duquel", "elle", "elles", "encore", "entre", "envoye", "envoyee", "envoyees", "envoyes",
-    "est", "etaient", "etais", "etait", "etant", "etc", "ete", "etes", "etre", "eux", "faire",
-    "fait", "font", "ici", "ils", "jusqu", "jusque", "laquelle", "lequel", "les", "lesquelles",
-    "lesquels", "leur", "leurs", "lorsqu", "lorsque", "lui", "mail", "mails", "mais", "malgre",
-    "meme", "memes", "mes", "message", "messages", "moi", "moins", "mon", "nos", "notre", "nous",
-    "ont", "oui", "par", "parce", "parmi", "pas", "pendant", "peu", "peut", "peuvent", "plus",
-    "pour", "pourquoi", "puis", "puisque", "quand", "que", "quel", "quelle", "quelles", "quelqu",
-    "quelque", "quelques", "quels", "qui", "quoi", "rien", "sans", "sera", "serait", "seront",
-    "ses", "soit", "sommes", "son", "sont", "sous", "suis", "sur", "tandis", "tant", "tel",
-    "telle", "telles", "tels", "tes", "toi", "ton", "tous", "tout", "toute", "toutes", "tres",
-    "trouve", "trouver", "trouvez", "une", "vers", "voici", "voila", "vos", "votre", "vous",
+    "afficher",
+    "affichez",
+    "afin",
+    "ainsi",
+    "alors",
+    "apres",
+    "assez",
+    "aucun",
+    "aucune",
+    "aupres",
+    "auquel",
+    "aura",
+    "aurait",
+    "aussi",
+    "autre",
+    "autres",
+    "aux",
+    "avaient",
+    "avais",
+    "avait",
+    "avant",
+    "avec",
+    "avez",
+    "aviez",
+    "avions",
+    "avoir",
+    "avons",
+    "ayant",
+    "car",
+    "ceci",
+    "cela",
+    "celle",
+    "celles",
+    "celui",
+    "ces",
+    "cet",
+    "cette",
+    "ceux",
+    "chaque",
+    "cherche",
+    "chercher",
+    "cherchez",
+    "chez",
+    "combien",
+    "comme",
+    "comment",
+    "contre",
+    "courriel",
+    "courriels",
+    "dans",
+    "deja",
+    "depuis",
+    "des",
+    "desquelles",
+    "desquels",
+    "doit",
+    "donc",
+    "dont",
+    "duquel",
+    "elle",
+    "elles",
+    "encore",
+    "entre",
+    "envoye",
+    "envoyee",
+    "envoyees",
+    "envoyes",
+    "est",
+    "etaient",
+    "etais",
+    "etait",
+    "etant",
+    "etc",
+    "ete",
+    "etes",
+    "etre",
+    "eux",
+    "faire",
+    "fait",
+    "font",
+    "ici",
+    "ils",
+    "jusqu",
+    "jusque",
+    "laquelle",
+    "lequel",
+    "les",
+    "lesquelles",
+    "lesquels",
+    "leur",
+    "leurs",
+    "lorsqu",
+    "lorsque",
+    "lui",
+    "mail",
+    "mails",
+    "mais",
+    "malgre",
+    "meme",
+    "memes",
+    "mes",
+    "message",
+    "messages",
+    "moi",
+    "moins",
+    "mon",
+    "nos",
+    "notre",
+    "nous",
+    "ont",
+    "oui",
+    "par",
+    "parce",
+    "parmi",
+    "pas",
+    "pendant",
+    "peu",
+    "peut",
+    "peuvent",
+    "plus",
+    "pour",
+    "pourquoi",
+    "puis",
+    "puisque",
+    "quand",
+    "que",
+    "quel",
+    "quelle",
+    "quelles",
+    "quelqu",
+    "quelque",
+    "quelques",
+    "quels",
+    "qui",
+    "quoi",
+    "rien",
+    "sans",
+    "sera",
+    "serait",
+    "seront",
+    "ses",
+    "soit",
+    "sommes",
+    "son",
+    "sont",
+    "sous",
+    "suis",
+    "sur",
+    "tandis",
+    "tant",
+    "tel",
+    "telle",
+    "telles",
+    "tels",
+    "tes",
+    "toi",
+    "ton",
+    "tous",
+    "tout",
+    "toute",
+    "toutes",
+    "tres",
+    "trouve",
+    "trouver",
+    "trouvez",
+    "une",
+    "vers",
+    "voici",
+    "voila",
+    "vos",
+    "votre",
+    "vous",
 ];
 
 /// Lower case with the common Latin diacritics removed, like FTS5's
@@ -370,7 +697,9 @@ fn vector_list(conn: &Connection, qvec: &[f32], f: &BoundFilters) -> Result<Vec<
         let mut st = conn.prepare(&format!(
             "SELECT rowid, distance FROM chunk_vectors WHERE embedding MATCH ?1 AND k = {KNN_K} ORDER BY distance"
         ))?;
-        let rows = st.query_map(params![blob], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
+        let rows = st.query_map(params![blob], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+        })?;
         rows.collect::<rusqlite::Result<_>>()?
     } else {
         let mut st = conn.prepare(&format!(
@@ -389,8 +718,11 @@ fn vector_list(conn: &Connection, qvec: &[f32], f: &BoundFilters) -> Result<Vec<
 /// Message id of each chunk.
 fn messages_of(conn: &Connection, chunk_ids: &[i64]) -> Result<HashMap<i64, String>> {
     let ids = serde_json::to_string(chunk_ids)?;
-    let mut st = conn.prepare("SELECT id, msg_id FROM chunks WHERE id IN (SELECT value FROM json_each(?1))")?;
-    let rows = st.query_map(params![ids], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut st = conn
+        .prepare("SELECT id, msg_id FROM chunks WHERE id IN (SELECT value FROM json_each(?1))")?;
+    let rows = st.query_map(params![ids], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -426,7 +758,9 @@ fn keyword_list(conn: &Connection, fts_query: &str, f: &BoundFilters) -> Result<
          WHERE chunks_fts MATCH :q AND {FILTER_SQL} \
          ORDER BY bm25(chunks_fts) LIMIT {KNN_K}"
     ))?;
-    let rows = st.query_map(f.params(&[(":q", &fts_query)]).as_slice(), |r| r.get::<_, i64>(0))?;
+    let rows = st.query_map(f.params(&[(":q", &fts_query)]).as_slice(), |r| {
+        r.get::<_, i64>(0)
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -584,21 +918,36 @@ pub fn search(
         hits.truncate(limit);
     }
     // 7. Snippets from the matching chunk.
-    let words: Vec<String> = terms.iter().map(|t| t.trim_matches('"').to_string()).collect();
+    let words: Vec<String> = terms
+        .iter()
+        .map(|t| t.trim_matches('"').to_string())
+        .collect();
     for h in &mut hits {
         h.snippet = snippet_for(conn, h, kw_chunk.get(&h.id).copied(), &words)?;
     }
-    tracing::debug!(vector = vec_ids.len(), text = fts_ids.len(), hits = hits.len(), "search done");
+    tracing::debug!(
+        vector = vec_ids.len(),
+        text = fts_ids.len(),
+        hits = hits.len(),
+        "search done"
+    );
     Ok(Results { hits, scorer })
 }
 
 /// The snippet shown for a hit: a window of its chunk around the first search word. The
 /// keyword list's chunk is used when it shows a word, else the hit's best chunk. Falls back
 /// to the stored `messages.snippet` (cleaned) when the chunk text is empty.
-fn snippet_for(conn: &Connection, h: &Hit, kw_chunk: Option<i64>, words: &[String]) -> Result<String> {
+fn snippet_for(
+    conn: &Connection,
+    h: &Hit,
+    kw_chunk: Option<i64>,
+    words: &[String],
+) -> Result<String> {
     let chunk_text = |id: i64| -> Result<String> {
         Ok(conn
-            .query_row("SELECT text FROM chunks WHERE id = ?1", params![id], |r| r.get::<_, String>(0))
+            .query_row("SELECT text FROM chunks WHERE id = ?1", params![id], |r| {
+                r.get::<_, String>(0)
+            })
             .optional()?
             .unwrap_or_default())
     };
@@ -636,9 +985,16 @@ fn rerank_hits(
     let docs: Result<Vec<String>> = hits
         .iter()
         .map(|h| {
-            let text: String = conn.query_row("SELECT text FROM chunks WHERE id = ?1", params![h.chunk_id], |r| r.get(0))?;
+            let text: String = conn.query_row(
+                "SELECT text FROM chunks WHERE id = ?1",
+                params![h.chunk_id],
+                |r| r.get(0),
+            )?;
             // Same shape as the indexed text (see `prepare` in main.rs).
-            Ok(format!("Subject: {}\nFrom: {} <{}>\n\n{}", h.subject, h.from_name, h.from_addr, text))
+            Ok(format!(
+                "Subject: {}\nFrom: {} <{}>\n\n{}",
+                h.subject, h.from_name, h.from_addr, text
+            ))
         })
         .collect();
     let order = match docs.and_then(|d| rerank::rerank(rc, query, &d)) {
@@ -678,7 +1034,10 @@ mod tests {
     #[test]
     fn stop_word_lists_are_sorted_and_folded() {
         for list in [STOP_EN, STOP_FR] {
-            assert!(list.windows(2).all(|w| w[0] < w[1]), "list must be sorted and unique");
+            assert!(
+                list.windows(2).all(|w| w[0] < w[1]),
+                "list must be sorted and unique"
+            );
             assert!(list.iter().all(|w| fold(w) == *w), "list must be folded");
         }
     }
@@ -712,8 +1071,14 @@ mod tests {
         assert_eq!(
             fts_terms(q),
             vec![
-                "\"alpha\"", "\"bravo\"", "\"charlie\"", "\"delta\"", "\"foxtrot\"",
-                "\"hotel\"", "\"juliet\"", "\"kilometre\""
+                "\"alpha\"",
+                "\"bravo\"",
+                "\"charlie\"",
+                "\"delta\"",
+                "\"foxtrot\"",
+                "\"hotel\"",
+                "\"juliet\"",
+                "\"kilometre\""
             ]
         );
         // Ties keep the earlier word: nine 3-letter words, the last one goes.
@@ -768,13 +1133,37 @@ mod tests {
         for (i, pair) in [(0, 1), (2, 3), (1, 4), (3, 4)].iter().enumerate() {
             let text = format!("{} and {}", words[pair.0], words[pair.1]);
             // The farther in meaning, the more likely a keyword boost would reorder them.
-            ix.add(&Msg::new(&format!("kw{i}"), vec![(text, at_angle(0.5 + i as f32 * 0.1))]));
+            ix.add(&Msg::new(
+                &format!("kw{i}"),
+                vec![(text, at_angle(0.5 + i as f32 * 0.1))],
+            ));
         }
         for i in 0..4 {
-            ix.add(&Msg::new(&format!("m{i}"), vec![("nothing".into(), at_angle(0.45 + i as f32 * 0.1))]));
+            ix.add(&Msg::new(
+                &format!("m{i}"),
+                vec![("nothing".into(), at_angle(0.45 + i as f32 * 0.1))],
+            ));
         }
-        let with_words = search(&ix.conn, &ix.cfg, "alpha bravo charlie delta echo", &Filters::default(), 10, &Options::default()).unwrap().hits;
-        let meaning_only = search(&ix.conn, &ix.cfg, "what is this", &Filters::default(), 10, &Options::default()).unwrap().hits;
+        let with_words = search(
+            &ix.conn,
+            &ix.cfg,
+            "alpha bravo charlie delta echo",
+            &Filters::default(),
+            10,
+            &Options::default(),
+        )
+        .unwrap()
+        .hits;
+        let meaning_only = search(
+            &ix.conn,
+            &ix.cfg,
+            "what is this",
+            &Filters::default(),
+            10,
+            &Options::default(),
+        )
+        .unwrap()
+        .hits;
         assert_eq!(ids(&with_words), ids(&meaning_only));
         assert_eq!(with_words.len(), 8);
     }
@@ -782,24 +1171,55 @@ mod tests {
     #[test]
     fn full_keyword_match_lifts_a_chunk() {
         let ix = TestIndex::new(at_angle(0.0));
-        ix.add(&Msg::new("near", vec![("unrelated words".into(), at_angle(0.1))]));
-        ix.add(&Msg::new("both", vec![("facture septembre".into(), at_angle(0.2))]));
-        let hits = search(&ix.conn, &ix.cfg, "facture septembre", &Filters::default(), 10, &Options::default()).unwrap().hits;
+        ix.add(&Msg::new(
+            "near",
+            vec![("unrelated words".into(), at_angle(0.1))],
+        ));
+        ix.add(&Msg::new(
+            "both",
+            vec![("facture septembre".into(), at_angle(0.2))],
+        ));
+        let hits = search(
+            &ix.conn,
+            &ix.cfg,
+            "facture septembre",
+            &Filters::default(),
+            10,
+            &Options::default(),
+        )
+        .unwrap()
+        .hits;
         assert_eq!(ids(&hits), vec!["both", "near"]);
     }
 
     fn run(ix: &TestIndex, q: &str, opts: &Options) -> Vec<Hit> {
-        search(&ix.conn, &ix.cfg, q, &Filters::default(), 10, opts).unwrap().hits
+        search(&ix.conn, &ix.cfg, q, &Filters::default(), 10, opts)
+            .unwrap()
+            .hits
     }
 
     #[test]
     fn scores_are_normalised_and_descending() {
         let ix = TestIndex::new(at_angle(0.0));
-        ix.add(&Msg::new("top", vec![("facture septembre".into(), at_angle(0.0))]));
+        ix.add(&Msg::new(
+            "top",
+            vec![("facture septembre".into(), at_angle(0.0))],
+        ));
         for i in 0..5 {
-            ix.add(&Msg::new(&format!("m{i}"), vec![("autre".into(), at_angle(0.1 + i as f32 * 0.1))]));
+            ix.add(&Msg::new(
+                &format!("m{i}"),
+                vec![("autre".into(), at_angle(0.1 + i as f32 * 0.1))],
+            ));
         }
-        let r = search(&ix.conn, &ix.cfg, "facture septembre", &Filters::default(), 10, &Options::default()).unwrap();
+        let r = search(
+            &ix.conn,
+            &ix.cfg,
+            "facture septembre",
+            &Filters::default(),
+            10,
+            &Options::default(),
+        )
+        .unwrap();
         assert_eq!(r.scorer, Scorer::Rrf);
         assert_eq!(r.hits.len(), 6);
         // Rank 1 of both lists: the best possible score.
@@ -819,9 +1239,15 @@ mod tests {
         // L2 distance of unit vectors at angle t is 2 sin(t / 2).
         ix.add(&Msg::new("near", vec![("un".into(), at_angle(0.2))])); // 0.20
         ix.add(&Msg::new("far", vec![("deux".into(), at_angle(1.2))])); // 1.13
-        let tight = Options { max_dist: 0.5, ..Default::default() };
+        let tight = Options {
+            max_dist: 0.5,
+            ..Default::default()
+        };
         assert_eq!(ids(&run(&ix, "rien", &tight)), vec!["near"]);
-        let tighter = Options { max_dist: 0.1, ..Default::default() };
+        let tighter = Options {
+            max_dist: 0.1,
+            ..Default::default()
+        };
         assert!(run(&ix, "rien", &tighter).is_empty());
         assert_eq!(run(&ix, "rien", &Options::default()).len(), 2);
         // The default keeps cosine similarity down to about 0.15.
@@ -832,23 +1258,38 @@ mod tests {
     fn keyword_only_hits_need_a_full_match() {
         let ix = TestIndex::new(at_angle(0.0));
         ix.add(&Msg::new("near", vec![("bonjour".into(), at_angle(0.1))]));
-        ix.add(&Msg::new("invoice", vec![("facture septembre 4711".into(), at_angle(1.5))]));
-        let tight = Options { max_dist: 0.5, ..Default::default() };
+        ix.add(&Msg::new(
+            "invoice",
+            vec![("facture septembre 4711".into(), at_angle(1.5))],
+        ));
+        let tight = Options {
+            max_dist: 0.5,
+            ..Default::default()
+        };
         // Every word matched: kept although it is far in meaning, with no distance.
         let hits = run(&ix, "facture 4711", &tight);
         // Rank 1 of one list each: a tie, the meaning list's hit first.
         assert_eq!(ids(&hits), vec!["near", "invoice"]);
         assert!(hits[1].distance.is_none());
         // 2 of 3 words: a partial match alone does not get a far chunk in.
-        assert_eq!(ids(&run(&ix, "facture septembre octobre", &tight)), vec!["near"]);
+        assert_eq!(
+            ids(&run(&ix, "facture septembre octobre", &tight)),
+            vec!["near"]
+        );
     }
 
     #[test]
     fn min_score_drops_weaker_hits() {
         let ix = TestIndex::new(at_angle(0.0));
-        ix.add(&Msg::new("top", vec![("facture septembre".into(), at_angle(0.0))]));
+        ix.add(&Msg::new(
+            "top",
+            vec![("facture septembre".into(), at_angle(0.0))],
+        ));
         ix.add(&Msg::new("other", vec![("autre".into(), at_angle(0.1))]));
-        let opts = Options { min_score: Some(0.9), ..Default::default() };
+        let opts = Options {
+            min_score: Some(0.9),
+            ..Default::default()
+        };
         let hits = run(&ix, "facture septembre", &opts);
         assert_eq!(ids(&hits), vec!["top"]);
         assert!(hits.iter().all(|h| h.score >= 0.9));
@@ -867,31 +1308,48 @@ mod tests {
         let ix = TestIndex::new(at_angle(0.0));
         for i in 0..250 {
             let id = format!("inbox{i}");
-            ix.add(&Msg::new(&id, vec![("facture".into(), at_angle(0.001 * i as f32))]));
+            ix.add(&Msg::new(
+                &id,
+                vec![("facture".into(), at_angle(0.001 * i as f32))],
+            ));
         }
-        let filler = "facture et beaucoup d'autres mots qui diluent le score du mot recherché ".repeat(5);
+        let filler =
+            "facture et beaucoup d'autres mots qui diluent le score du mot recherché ".repeat(5);
         let odd = Msg::new("odd", vec![(filler, at_angle(0.6))]);
         ix.add(&make_odd(odd));
         ix
     }
 
     fn filtered(ix: &TestIndex, f: &Filters) -> Vec<String> {
-        ids(&search(&ix.conn, &ix.cfg, "facture", f, 10, &Options::default()).unwrap().hits)
+        ids(
+            &search(&ix.conn, &ix.cfg, "facture", f, 10, &Options::default())
+                .unwrap()
+                .hits,
+        )
     }
 
     #[test]
     fn folder_filter_applies_inside_both_lists() {
-        let ix = crowded_index(|m| Msg { folder: ".Church", ..m });
+        let ix = crowded_index(|m| Msg {
+            folder: ".Church",
+            ..m
+        });
         // Not in the global top 100 of either list.
         assert!(!filtered(&ix, &Filters::default()).contains(&"odd".to_string()));
-        let f = Filters { folder: Some(".Church".into()), ..Default::default() };
+        let f = Filters {
+            folder: Some(".Church".into()),
+            ..Default::default()
+        };
         assert_eq!(filtered(&ix, &f), vec!["odd"]);
     }
 
     #[test]
     fn date_filter_applies_inside_both_lists() {
         // 2020-01-15, the others are in 2026.
-        let ix = crowded_index(|m| Msg { date: 1_579_046_400, ..m });
+        let ix = crowded_index(|m| Msg {
+            date: 1_579_046_400,
+            ..m
+        });
         let f = Filters {
             from: Some("2020-01-01".into()),
             to: Some("2020-02-01".into()),
@@ -899,17 +1357,29 @@ mod tests {
         };
         assert_eq!(filtered(&ix, &f), vec!["odd"]);
         // `to` is exclusive.
-        let f = Filters { to: Some("2020-01-15".into()), ..Default::default() };
+        let f = Filters {
+            to: Some("2020-01-15".into()),
+            ..Default::default()
+        };
         assert!(filtered(&ix, &f).is_empty());
     }
 
     #[test]
     fn sender_filter_applies_inside_both_lists() {
-        let ix = crowded_index(|m| Msg { from: "Treasurer_50%@church.example", ..m });
-        let f = Filters { sender: Some("TREASURER_50%".into()), ..Default::default() };
+        let ix = crowded_index(|m| Msg {
+            from: "Treasurer_50%@church.example",
+            ..m
+        });
+        let f = Filters {
+            sender: Some("TREASURER_50%".into()),
+            ..Default::default()
+        };
         assert_eq!(filtered(&ix, &f), vec!["odd"]);
         // Wildcards in the filter are literal: "_" does not match any character.
-        let f = Filters { sender: Some("treasurer_5_%".into()), ..Default::default() };
+        let f = Filters {
+            sender: Some("treasurer_5_%".into()),
+            ..Default::default()
+        };
         assert!(filtered(&ix, &f).is_empty());
     }
 
@@ -924,18 +1394,30 @@ mod tests {
             ))
             .unwrap();
         let blob = embed::to_blob(q);
-        st.query_map(f.params(&[(":vec", &blob)]).as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
+        st.query_map(f.params(&[(":vec", &blob)]).as_slice(), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
     }
 
     #[test]
     fn filtered_vector_list_is_exact() {
-        let ix = crowded_index(|m| Msg { folder: ".Church", ..m });
+        let ix = crowded_index(|m| Msg {
+            folder: ".Church",
+            ..m
+        });
         let q = at_angle(0.0);
         for folder in [".Church", "INBOX"] {
-            let f = BoundFilters::new(&ix.conn, &Filters { folder: Some(folder.into()), ..Default::default() }).unwrap();
+            let f = BoundFilters::new(
+                &ix.conn,
+                &Filters {
+                    folder: Some(folder.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             let got = vector_list(&ix.conn, &q, &f).unwrap();
             let want = exact_scan(&ix.conn, &q, &f);
             assert_eq!(got.len(), want.len());
@@ -955,7 +1437,10 @@ mod tests {
     #[ignore]
     fn bench_vector_paths() {
         const DIM: usize = 1024;
-        let chunks: usize = std::env::var("BENCH_CHUNKS").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+        let chunks: usize = std::env::var("BENCH_CHUNKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut unit = move || {
             let mut v: Vec<f32> = (0..DIM)
@@ -983,12 +1468,22 @@ mod tests {
                 _ => "INBOX",
             };
             let id = format!("m{m}");
-            ix.add(&Msg { folder, ..Msg::new(&id, vec![("a".into(), unit()), ("b".into(), unit())]) });
+            ix.add(&Msg {
+                folder,
+                ..Msg::new(&id, vec![("a".into(), unit()), ("b".into(), unit())])
+            });
         }
         ix.conn.execute_batch("COMMIT").unwrap();
         println!("built {chunks} chunks in {:?}", t.elapsed());
         let bound = |folder: Option<&str>| {
-            BoundFilters::new(&ix.conn, &Filters { folder: folder.map(String::from), ..Default::default() }).unwrap()
+            BoundFilters::new(
+                &ix.conn,
+                &Filters {
+                    folder: folder.map(String::from),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
         };
         let time = |label: &str, run: &dyn Fn() -> usize| {
             run(); // warm the cache
@@ -1001,27 +1496,37 @@ mod tests {
         };
         let conn = &ix.conn;
         let q = &q;
-        time(&format!("no filter, KNN k={KNN_K}"), &|| vector_list(conn, q, &bound(None)).unwrap().len());
+        time(&format!("no filter, KNN k={KNN_K}"), &|| {
+            vector_list(conn, q, &bound(None)).unwrap().len()
+        });
         for (folder, share) in [(".Small", "1%"), (".Mid", "20%"), ("INBOX", "79%")] {
             let f = bound(Some(folder));
-            time(&format!("{folder} ({share} of chunks), KNN with rowid IN"), &|| {
-                vector_list(conn, q, &f).unwrap().len()
-            });
+            time(
+                &format!("{folder} ({share} of chunks), KNN with rowid IN"),
+                &|| vector_list(conn, q, &f).unwrap().len(),
+            );
             if folder == ".Small" || std::env::var("BENCH_SLOW").is_ok() {
-                time(&format!("{folder} ({share} of chunks), exact scan with vec_distance_L2"), &|| {
-                    exact_scan(conn, q, &f).len()
-                });
+                time(
+                    &format!("{folder} ({share} of chunks), exact scan with vec_distance_L2"),
+                    &|| exact_scan(conn, q, &f).len(),
+                );
             }
         }
     }
 
     #[test]
     fn collapse_keeps_the_best_chunk_per_message() {
-        let msg_of: HashMap<i64, String> =
-            [(1, "a"), (2, "a"), (3, "b"), (4, "a"), (5, "c")].iter().map(|(c, m)| (*c, m.to_string())).collect();
+        let msg_of: HashMap<i64, String> = [(1, "a"), (2, "a"), (3, "b"), (4, "a"), (5, "c")]
+            .iter()
+            .map(|(c, m)| (*c, m.to_string()))
+            .collect();
         assert_eq!(
             collapse(&[2, 1, 3, 4, 5], &msg_of),
-            vec![("a".to_string(), 2), ("b".to_string(), 3), ("c".to_string(), 5)]
+            vec![
+                ("a".to_string(), 2),
+                ("b".to_string(), 3),
+                ("c".to_string(), 5)
+            ]
         );
     }
 
@@ -1030,8 +1535,9 @@ mod tests {
         let ix = TestIndex::new(at_angle(0.0));
         // A's 8 chunks all match fairly well; B and C a little less than A's best, but
         // better than most of A's other chunks.
-        let a: Vec<(String, Vec<f32>)> =
-            (0..8).map(|i| (format!("a{i}"), at_angle(0.010 + 0.001 * i as f32))).collect();
+        let a: Vec<(String, Vec<f32>)> = (0..8)
+            .map(|i| (format!("a{i}"), at_angle(0.010 + 0.001 * i as f32)))
+            .collect();
         ix.add(&Msg::new("A", a));
         ix.add(&Msg::new("B", vec![("b".into(), at_angle(0.0115))]));
         ix.add(&Msg::new("C", vec![("c".into(), at_angle(0.0135))]));
@@ -1052,12 +1558,18 @@ mod tests {
         // D: one chunk close in meaning, another far one that holds the word.
         ix.add(&Msg::new(
             "D",
-            vec![("trois".into(), at_angle(0.2)), (format!("facture{filler}"), at_angle(1.5))],
+            vec![
+                ("trois".into(), at_angle(0.2)),
+                (format!("facture{filler}"), at_angle(1.5)),
+            ],
         ));
         ix.add(&Msg::new("Y", vec![("facture".into(), at_angle(1.5))]));
         ix.add(&Msg::new("Z", vec![("facture".into(), at_angle(1.5))]));
         // Far chunks are out of the meaning list; the keyword list is Y, Z, D.
-        let opts = Options { max_dist: 1.0, ..Default::default() };
+        let opts = Options {
+            max_dist: 1.0,
+            ..Default::default()
+        };
         let hits = run(&ix, "facture", &opts);
         let order = ids(&hits);
         let pos = |id: &str| order.iter().position(|x| x == id).unwrap();
@@ -1071,7 +1583,11 @@ mod tests {
         assert!(d.distance.is_some());
         let near_chunk: i64 = ix
             .conn
-            .query_row("SELECT id FROM chunks WHERE msg_id = 'D' AND chunk_no = 0", [], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM chunks WHERE msg_id = 'D' AND chunk_no = 0",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(d.chunk_id, near_chunk);
         assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
@@ -1092,7 +1608,10 @@ mod tests {
             let id = format!("m{i}");
             let m = Msg {
                 subject: "Sujet",
-                ..Msg::new(&id, vec![(format!("texte {i}"), at_angle(0.1 * (i + 1) as f32))])
+                ..Msg::new(
+                    &id,
+                    vec![(format!("texte {i}"), at_angle(0.1 * (i + 1) as f32))],
+                )
             };
             ix.add(&m);
         }
@@ -1127,10 +1646,16 @@ mod tests {
         assert_eq!(req["top_k"], 3);
         let docs = req["documents"].as_array().unwrap();
         assert_eq!(docs.len(), 3);
-        assert_eq!(docs[0], "Subject: Sujet\nFrom:  <someone@example.com>\n\ntexte 0");
+        assert_eq!(
+            docs[0],
+            "Subject: Sujet\nFrom:  <someone@example.com>\n\ntexte 0"
+        );
 
         // --min-score applies to the reranker's score.
-        let opts = Options { min_score: Some(0.85), ..opts };
+        let opts = Options {
+            min_score: Some(0.85),
+            ..opts
+        };
         let r = search(&ix.conn, &ix.cfg, "texte", &Filters::default(), 2, &opts).unwrap();
         assert_eq!(ids(&r.hits), vec!["m2"]);
     }
@@ -1138,12 +1663,28 @@ mod tests {
     #[test]
     fn reranker_failure_keeps_the_fused_order() {
         let ix = four_messages();
-        let plain = search(&ix.conn, &ix.cfg, "texte", &Filters::default(), 3, &Options::default()).unwrap();
+        let plain = search(
+            &ix.conn,
+            &ix.cfg,
+            "texte",
+            &Filters::default(),
+            3,
+            &Options::default(),
+        )
+        .unwrap();
         assert_eq!(plain.scorer, Scorer::Rrf);
         let (base, seen) = crate::testutil::fake_server(|_| (500, "boom".into()));
         let (closing, connections) = crate::testutil::closing_server();
         for url in [format!("{base}/v1/rerank"), format!("{closing}/v1/rerank")] {
-            let r = search(&ix.conn, &ix.cfg, "texte", &Filters::default(), 3, &rerank_cfg(&url, 30)).unwrap();
+            let r = search(
+                &ix.conn,
+                &ix.cfg,
+                "texte",
+                &Filters::default(),
+                3,
+                &rerank_cfg(&url, 30),
+            )
+            .unwrap();
             assert_eq!(r.scorer, Scorer::Rrf);
             assert_eq!(ids(&r.hits), ids(&plain.hits));
             let scores = |h: &[Hit]| h.iter().map(|x| x.score).collect::<Vec<_>>();
@@ -1159,11 +1700,18 @@ mod tests {
         let ix = TestIndex::new(at_angle(0.0));
         let intro = "Bonjour à tous, voici les nouvelles de la paroisse. ".repeat(4);
         let middle = "Les travaux de la salle avancent bien cette semaine. ".repeat(4);
-        let third = format!("{} Le grand événement de la chorale aura lieu samedi. {}", middle, middle);
+        let third = format!(
+            "{} Le grand événement de la chorale aura lieu samedi. {}",
+            middle, middle
+        );
         // The first chunk is the closest in meaning; the word is only in the third.
         ix.add(&Msg::new(
             "news",
-            vec![(intro.clone(), at_angle(0.1)), (middle.clone(), at_angle(0.2)), (third, at_angle(0.3))],
+            vec![
+                (intro.clone(), at_angle(0.1)),
+                (middle.clone(), at_angle(0.2)),
+                (third, at_angle(0.3)),
+            ],
         ));
         let hits = run(&ix, "evenement chorale", &Options::default());
         assert_eq!(hits.len(), 1);
@@ -1171,7 +1719,11 @@ mod tests {
         assert!(hits[0].snippet.contains("événement"), "{}", hits[0].snippet);
         // Found by meaning only: the start of its best chunk.
         let hits = run(&ix, "rien du tout", &Options::default());
-        assert!(hits[0].snippet.starts_with("Bonjour à tous"), "{}", hits[0].snippet);
+        assert!(
+            hits[0].snippet.starts_with("Bonjour à tous"),
+            "{}",
+            hits[0].snippet
+        );
     }
 
     #[test]

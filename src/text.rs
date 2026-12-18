@@ -165,9 +165,12 @@ pub fn clean_text(s: &str) -> String {
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2066}'..='\u{2069}' => None,
-            '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => {
-                Some(' ')
-            }
+            '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}' => Some(' '),
             c if c.is_control() => None,
             c => Some(c),
         })
@@ -176,7 +179,10 @@ pub fn clean_text(s: &str) -> String {
 
 /// `clean_text`, then every run of white space as one space, trimmed.
 pub fn clean_line(s: &str) -> String {
-    clean_text(s).split_whitespace().collect::<Vec<_>>().join(" ")
+    clean_text(s)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// About how many characters a snippet has.
@@ -256,7 +262,10 @@ pub fn snippet_window(text: &str, terms: &[String]) -> String {
     let mut end = (start + SNIPPET_CHARS).min(chars.len());
     if end < chars.len() {
         // End on a word boundary unless that would lose too much.
-        if let Some(sp) = (start + SNIPPET_CHARS * 3 / 4..end).rev().find(|&k| chars[k] == ' ') {
+        if let Some(sp) = (start + SNIPPET_CHARS * 3 / 4..end)
+            .rev()
+            .find(|&k| chars[k] == ' ')
+        {
             end = sp;
         }
     }
@@ -304,7 +313,8 @@ mod tests {
     }
 
     fn long_text() -> String {
-        let before = "Bonjour à tous, voici les nouvelles de la semaine pour la paroisse. ".repeat(5);
+        let before =
+            "Bonjour à tous, voici les nouvelles de la semaine pour la paroisse. ".repeat(5);
         let after = " Merci de votre attention et à bientôt pour la suite des activités.".repeat(5);
         format!("{before}Le grand événement de la chorale aura lieu samedi.{after}")
     }
@@ -316,7 +326,11 @@ mod tests {
         assert!(s.starts_with('…') && s.ends_with('…'), "{s}");
         assert!(s.chars().count() <= SNIPPET_CHARS + 2);
         // A few words of context before it, starting on a word.
-        assert!(s.starts_with("…Le grand événement de la chorale") || s.contains("événement de la chorale"), "{s}");
+        assert!(
+            s.starts_with("…Le grand événement de la chorale")
+                || s.contains("événement de la chorale"),
+            "{s}"
+        );
         assert!(!s[3..].starts_with(' '));
     }
 
@@ -341,7 +355,10 @@ mod tests {
     fn window_near_the_end_keeps_a_full_length() {
         let text = format!("{} final mot", "début ".repeat(60));
         let s = snippet_window(&text, &["final".into()]);
-        assert!(s.contains("final mot") && s.starts_with('…') && !s.ends_with('…'), "{s}");
+        assert!(
+            s.contains("final mot") && s.starts_with('…') && !s.ends_with('…'),
+            "{s}"
+        );
         assert!(s.chars().count() > SNIPPET_CHARS / 2);
     }
 

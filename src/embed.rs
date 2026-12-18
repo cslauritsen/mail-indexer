@@ -120,7 +120,12 @@ fn post_json(url: &str, bearer: Option<&str>, body: &Value) -> Result<Value> {
 
 /// POSTs JSON with the given retry policy. A failed status is an `HttpStatus` error
 /// (with a short excerpt of the response as context).
-pub fn post_json_with(url: &str, bearer: Option<&str>, body: &Value, retry: &Retry) -> Result<Value> {
+pub fn post_json_with(
+    url: &str,
+    bearer: Option<&str>,
+    body: &Value,
+    retry: &Retry,
+) -> Result<Value> {
     let label = retry.label;
     let mut attempt: u32 = 0;
     loop {
@@ -144,7 +149,12 @@ pub fn post_json_with(url: &str, bearer: Option<&str>, body: &Value, retry: &Ret
                 if (code == 429 || code >= 500) && attempt < retry.status_attempts {
                     let backoff = Duration::from_secs((2u64 << attempt.min(5)).min(60));
                     let wait = retry_after.unwrap_or(backoff).min(retry.max_wait);
-                    tracing::warn!(code, attempt, wait_ms = wait.as_millis() as u64, "{label} API error, retrying");
+                    tracing::warn!(
+                        code,
+                        attempt,
+                        wait_ms = wait.as_millis() as u64,
+                        "{label} API error, retrying"
+                    );
                     std::thread::sleep(wait);
                     continue;
                 }

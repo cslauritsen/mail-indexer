@@ -54,7 +54,10 @@ pub fn fake_ollama(vector: Vec<f32>) -> String {
             .and_then(|v| v["input"].as_array().map(|a| a.len()))
             .unwrap_or(1);
         let embeddings = vec![vector.clone(); n];
-        (200, serde_json::json!({ "embeddings": embeddings }).to_string())
+        (
+            200,
+            serde_json::json!({ "embeddings": embeddings }).to_string(),
+        )
     });
     format!("{base}/api/embed")
 }
